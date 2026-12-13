@@ -41,6 +41,8 @@ classifiers = [
 [project.optional-dependencies]
 test = [
     "pytest>=8",
+    # test/unit/test_undefined_names.py: static undefined-name check
+    "pyflakes>=3.2",
 ]
 
 [project.urls]
@@ -79,6 +81,10 @@ acc2fa = "mycotools.deprecated:acc2fa"                    # mtdb accession fa
 acc2gff = "mycotools.deprecated:acc2gff"                  # mtdb accession gff
 acc2gbk = "mycotools.deprecated:acc2gbk"                  # mtdb accession gbk
 acc2locus = "mycotools.deprecated:acc2locus"              # mtdb accession locus
+update_mtdb = "mycotools.deprecated:update_mtdb"          # mtdb update
+extract_mtdb = "mycotools.deprecated:extract_mtdb"        # mtdb extract
+manage_mtdb = "mycotools.deprecated:manage_mtdb"          # mtdb manage
+predb2mtdb = "mycotools.deprecated:predb2mtdb"            # mtdb predb
 
 
 [tool.setuptools.packages.find]

@@ -548,3 +548,57 @@ def test_the_lookup_returns_to_the_original_directory(tmp_path, monkeypatch):
     )
 
     assert str(ncbi.Path.cwd()) == before
+
+
+def test_ncbidb2df_reads_stdin_text():
+    """`stdin=True` parses the table text itself (needs io.StringIO)."""
+    from mycotools.download.ncbi import ncbidb2df
+
+    df = ncbidb2df("ome\tassembly_acc\nfoo1\tGCA_000000001.1\n", stdin=True)
+    assert list(df["assembly_acc"]) == ["GCA_000000001.1"]
+
+
+# --------------------------------------------------------------------------- #
+# Entrez retries: a dropped connection must be retried, not end the run
+# --------------------------------------------------------------------------- #
+def test_esearch_retries_a_dropped_connection(monkeypatch):
+    import http.client
+    from mycotools.download import ncbi
+
+    calls = []
+
+    def _esearch(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise http.client.RemoteDisconnected("closed")
+        return "handle"
+
+    monkeypatch.setattr(ncbi.Entrez, "esearch", _esearch)
+    monkeypatch.setattr(ncbi.Entrez, "read", lambda h: {"IdList": ["10", "9"]})
+    monkeypatch.setattr(ncbi.time, "sleep", lambda s: None)
+    assert ncbi.esearch_ncbi("GCA_1.1", "assembly") == ["10", "9"]
+    assert len(calls) == 2
+
+
+def test_esearch_returns_none_when_ncbi_is_unreachable(monkeypatch):
+    from mycotools.download import ncbi
+
+    def _esearch(**kwargs):
+        raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(ncbi.Entrez, "esearch", _esearch)
+    monkeypatch.setattr(ncbi.time, "sleep", lambda s: None)
+    assert ncbi.esearch_ncbi("GCA_1.1", "assembly", max_attempts=2) is None
+
+
+def test_esummary_raises_runtimeerror_when_exhausted(monkeypatch):
+    import pytest
+    from mycotools.download import ncbi
+
+    def _esummary(**kwargs):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(ncbi.Entrez, "esummary", _esummary)
+    monkeypatch.setattr(ncbi.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="UID 42"):
+        ncbi.esummary_ncbi("42", "assembly", max_attempts=2)

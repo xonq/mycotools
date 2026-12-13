@@ -436,8 +436,9 @@ def add_genes(gtf, safe=True, comps=gtf_comps(), gene_prefix="gene_id"):
             #        toadd = set()
             # for each existing entry in the rnas of gene_dict, append a new
             if gene_dict[gene]["rna"]:
-                for rna, rna_entry in gene_dict[gene]["rna"]:
-                    insert_list.extend([[index, rna_entry], [index, new_entry]])
+                # the annotated RNA entries are already in the GTF; only the
+                # gene is new (re-inserting an RNA duplicates the same object)
+                insert_list.append([index, new_entry])
             # we must infer the coordinates from the exons
             else:
                 # for each transcript id in the exon information

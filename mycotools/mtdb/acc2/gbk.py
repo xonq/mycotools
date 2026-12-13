@@ -29,7 +29,9 @@ def col_cds(
             try:
                 alias = re.search(gff3_comps()["Alias"], entry["attributes"])[1]
             except TypeError:
-                logger.error("could not extract Alias ID from " + gff)
+                logger.error(
+                    "could not extract Alias ID from " + entry["attributes"]
+                )
                 continue
             aliases = alias.split("|")  # to address alternate splicing in gene
             # aliases
@@ -372,12 +374,12 @@ def gen_gbk(
             }
             contig_dict = {k: contig_dict[k] for k in seq_coords}
 
-            breaks, count0 = set(), 0
+            # break after a gene whose end is too far from the next gene's start
+            breaks, k0, v0 = set(), None, None
             for k1, v1 in seq_coords.items():
-                if count0:
-                    if v1[0] - v0[1] > break_contigs:
-                        breaks.add(k0)
-                count0 += 1
+                if k0 is not None and v1[0] - v0[1] > break_contigs:
+                    breaks.add(k0)
+                k0, v0 = k1, v1
 
             count1 = 0
             if breaks:
@@ -464,7 +466,13 @@ def ome_main(
             )
             gbks[key].append(
                 gen_gbk(
-                    cds_dict[ome], row, fna, faa, ome, product_searches, break_contigs
+                    cds_dict[ome],
+                    row,
+                    fna,
+                    faa,
+                    ome,
+                    product_searches,
+                    break_contigs=break_contigs,
                 )
             )
     return gbks

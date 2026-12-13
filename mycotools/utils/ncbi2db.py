@@ -216,6 +216,3 @@ def main(
     else:
         return ncbi_df, ref_db, []  # , duplicates
 
-
-if __name__ == "__main__":
-    cli()

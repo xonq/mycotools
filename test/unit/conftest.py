@@ -5,9 +5,12 @@ Everything here keeps tests *offline*: no JGI/NCBI login, no downloads. The
 per-script suites built on top of these fixtures should only exercise argument
 handling, argparse surfaces, and login-free helper functions.
 """
+import atexit
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,15 @@ import pytest
 # test/  (this file lives in test/unit/)
 TEST_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = TEST_DIR.parent
+
+# Isolate HOME before any test module imports mycotools. Importing
+# `mycotools.lib.dbtools` reads `~/.mycotools/config.json` and exports the
+# linked database's MYCODB/MYCOFNA/MYCOFAA/MYCOGFF3 into os.environ, overriding
+# whatever a test set -- so without this, offline tests and every subprocess
+# they spawn resolve (and can write to) the developer's real primary MTDB.
+_TEST_HOME = tempfile.mkdtemp(prefix="mycotools-unit-home-")
+os.environ["HOME"] = _TEST_HOME
+atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

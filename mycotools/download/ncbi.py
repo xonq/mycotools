@@ -11,8 +11,11 @@ import math
 import time
 import shutil
 import urllib
+import urllib.error
+import http.client
 import logging
 import zipfile
+from io import StringIO
 import argparse
 import warnings
 import subprocess
@@ -108,32 +111,45 @@ def wait_for_ncbi(count, api=False):
     return count
 
 
-def esearch_ncbi(accession, column, database="assembly"):
-    search_term, esc_count = f"{accession}[{column}]", 0
-    while esc_count < 3:
+# Entrez failures worth retrying: HTTP errors (urllib.error.HTTPError is a
+# URLError is an OSError), dropped/reset connections (http.client's
+# RemoteDisconnected is a ConnectionResetError), timeouts, and the
+# RuntimeError Bio.Entrez raises when NCBI returns an error document. Only
+# HTTPError used to be retried, so one dropped connection ended a multi-hour
+# `mtdb update`.
+ENTREZ_RETRY_ERRORS = (RuntimeError, OSError, http.client.HTTPException)
+
+
+def _entrez_backoff(attempt, cap=30):
+    time.sleep(min(cap, 2 ** attempt))
+
+
+def esearch_ncbi(accession, column, database="assembly", max_attempts=5):
+    """Return the Entrez IdList for `accession` -- empty when NCBI has no hit --
+    or None when NCBI could not be queried after `max_attempts` tries."""
+    search_term = f"{accession}[{column}]"
+    for attempt in range(max_attempts):
         try:
             handle = Entrez.esearch(db=database, term=search_term)
-            genome_ids = Entrez.read(handle)["IdList"]
-            break
-        except (RuntimeError, urllib.error.HTTPError):
-            time.sleep(1)
-            esc_count += 1
-    else:
-        logger.error(f"{accession} failed to search NCBI")
-        return None
-    return genome_ids
+            return Entrez.read(handle)["IdList"]
+        except ENTREZ_RETRY_ERRORS as error:
+            logger.debug(f"{accession} esearch attempt {attempt + 1} failed: {error}")
+            _entrez_backoff(attempt)
+    logger.error(f"{accession} failed to search NCBI")
+    return None
 
 
-def esummary_ncbi(ID, database):
+def esummary_ncbi(ID, database, max_attempts=10):
+    """Return the Entrez summary record for `ID`; raise RuntimeError after
+    `max_attempts` failed or unpopulated responses."""
 
-    esc_count = 0
-    while esc_count < 10:
-        esc_count += 1
+    for attempt in range(max_attempts):
         try:
             handle = Entrez.esummary(db=database, id=ID, report="full")
             record = Entrez.read(handle, validate=False)
-        except urllib.error.HTTPError:
-            time.sleep(0.1)
+        except ENTREZ_RETRY_ERRORS as error:
+            logger.debug(f"{ID} esummary attempt {attempt + 1} failed: {error}")
+            _entrez_backoff(attempt)
             continue
         if database == "assembly":
             try:  # is it populated with an FTP?
@@ -145,12 +161,8 @@ def esummary_ncbi(ID, database):
             except IndexError:  # wait a sec and retry
                 time.sleep(1)
                 continue
-        break
-    else:  # too many failed attempts
-        if esc_count >= 10:
-            raise urllib.error.HTTPError("\tERROR: FTP request failed")
-
-    return record
+        return record
+    raise RuntimeError(f"NCBI esummary failed for {database} UID {ID}")
 
 
 # collects paths to download proteomes and assemblies

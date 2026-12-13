@@ -19,6 +19,8 @@ micromamba run -n mycotools pytest test/ -q               # scaffold + update_mt
 | --- | --- |
 | `conftest.py` | Shared fixtures: `offline_env` (autouse; strips `MYCODB`, sets dummy `MYCO*` prefixes), path fixtures (`ust_mtdb`, `reference_mtdb`, `repo_root`, `test_data_dir`), and a `run_cli` subprocess helper. |
 | `test_cli_smoke.py` | Data-driven **import** + **`--help` doesn't crash** checks for every entry-point script. The backbone: one parametrized case per script. |
+| `test_undefined_names.py` | Static pyflakes check: no undefined names anywhere in `mycotools/` (most of the package only runs past a JGI/NCBI login, so this is the one check that sees all of it). Needs `pyflakes` (in the `test` extra). |
+| `test_rename.py`, `test_acc2.py`, `test_seq_gff.py`, `test_phylo_tree.py`, `test_cluster_fasta.py`, `test_gtf2gff3.py` | Regression tests for CLI paths that crashed on undefined names (and the bugs behind them): user-supplied rename characters, `mtdb accession gff -g/-o/-c`, `gbk --split`, minus-strand `seq gff` flanks, `phylo tree` without `-o`, iterative mmseqs direction switches, GTF transcript lines. External tools (mmseqs) are stubbed. |
 | `test_lib_biotools.py` | A concrete, worked example of deeper unit tests (pure `fa2dict`/`dict2fa` parsers) — the pattern to copy for real logic. |
 | `_template.py` | Copy to `test_<script>.py` and fill in the TODOs to grow a per-script suite. Not collected (leading underscore). |
 
@@ -37,15 +39,17 @@ parsing, and login-free helpers driven by `test/ust.mtdb`.
 
 ## Currently broken scripts (xfailed, not hidden)
 
-`test_cli_smoke.py` marks these `xfail` so the suite stays green while
-documenting the breakage. Fixing one turns its test **XPASS**, signalling that
-the entry should be dropped from `KNOWN_BROKEN`:
+`test_cli_smoke.py` marks modules listed in `KNOWN_BROKEN` as `xfail` so the
+suite stays green while documenting the breakage; fixing one turns its test
+**XPASS**, signalling that the entry should be dropped. The list is currently
+empty.
 
-| Script | Failure |
-| --- | --- |
-| `fa2hmmer2fa` | `ImportError: cannot import name 'compAcc2fa' from mycotools.db2search` |
-| `s2subs` | registered as a console entry point in `pyproject.toml`, but `mycotools/s2subs.py` does not exist (`ModuleNotFoundError`) |
-| `treetools` | `TypeError` on a `type | None` union hint — that syntax needs Python ≥ 3.10; the pinned env is 3.9 |
+## Isolation
+
+`conftest.py` points `HOME` at a throwaway directory at import time. Importing
+`mycotools.lib.dbtools` exports the active database from
+`~/.mycotools/config.json` into `MYCODB`/`MYCO*`, overriding anything a test
+sets, so without this the CLI tests resolve your real primary MTDB.
 
 `test_entry_point_modules_match_pyproject` fails if a new `[project.scripts]`
 entry is added without a scaffold entry, keeping the list from drifting.

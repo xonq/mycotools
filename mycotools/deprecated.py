@@ -75,3 +75,9 @@ acc2fa = _make_shim("acc2fa", "mtdb accession fa", "mycotools.mtdb.acc2.fa")
 acc2gff = _make_shim("acc2gff", "mtdb accession gff", "mycotools.mtdb.acc2.gff")
 acc2gbk = _make_shim("acc2gbk", "mtdb accession gbk", "mycotools.mtdb.acc2.gbk")
 acc2locus = _make_shim("acc2locus", "mtdb accession locus", "mycotools.mtdb.acc2.locus")
+
+# --- v1 `*_mtdb` database commands (now `mtdb <SUBCOMMAND>`) ------------------
+update_mtdb = _make_shim("update_mtdb", "mtdb update", "mycotools.mtdb.update")
+extract_mtdb = _make_shim("extract_mtdb", "mtdb extract", "mycotools.mtdb.extract")
+manage_mtdb = _make_shim("manage_mtdb", "mtdb manage", "mycotools.mtdb.manage")
+predb2mtdb = _make_shim("predb2mtdb", "mtdb predb", "mycotools.mtdb.predb")

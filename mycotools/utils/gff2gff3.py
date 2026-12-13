@@ -7,7 +7,13 @@ import re
 import sys
 import argparse
 from collections import defaultdict
-from mycotools.lib.biotools import gff2list, list2gff, gff2_comps, gff3_comps
+from mycotools.lib.biotools import (
+    gff2list,
+    list2gff,
+    gff2_comps,
+    gff3_comps,
+    gtf_comps,
+)
 from mycotools.lib.kontools import format_path, setup_logging
 from mycotools.utils.gtf2gff3 import add_genes
 from mycotools.utils.cur_gff3 import rename_and_organize

@@ -551,7 +551,7 @@ def ntmain(
                     del pos_dict[seqid][startGene]
                 else:
                     rev_comp = str(
-                        Seq(assem_dict[contig]["sequence"]).reverse_complement()
+                        Seq(assem_dict[seqid]["sequence"]).reverse_complement()
                     )
                     startFlanks[seqid] = neg_plus_minus(
                         neg_dict[seqid][startGene],

@@ -62,7 +62,6 @@ from mycotools.gff.svg import main as gff2svg
 from mycotools.homology.db import blast_main as db2search
 from mycotools.rename import main as ome2name
 
-# from mycotools.utils.og2mycodb import mycodbHGs, extract_ogs
 from mycotools.phylo.synteny import compile_homolog_groups
 from pathlib import Path
 

@@ -249,8 +249,10 @@ def test_reports_and_genomes_carry_separate_defaults():
     reports = inspect.signature(mod.dwnld_data_reports).parameters
     genomes = inspect.signature(ncbi.download_datasets).parameters
 
-    assert reports["report_chunk"].default == 500
-    assert inspect.signature(ncbi.main).parameters["chunk"].default == 25
+    genome_chunk = inspect.signature(ncbi.main).parameters["chunk"].default
+    assert genome_chunk == 25
+    # reports are KB-scale metadata, so their chunk is sized well above genomes'
+    assert reports["report_chunk"].default > genome_chunk
     # the report path must not take the genome knob, or the two resynchronize
     assert "chunk" not in reports
     assert "report_chunk" not in genomes
@@ -264,7 +266,6 @@ def test_reports_and_genomes_carry_separate_defaults():
         ("clean_ncbi_df", {"report_chunk"}),
         ("ref_update", {"chunk"}),  # genomes only; never acquires reports
         ("rogue_update", {"chunk", "report_chunk"}),
-        ("control_flow", {"chunk", "report_chunk"}),
     ],
 )
 def test_each_function_takes_only_the_knobs_it_uses(func, expect):

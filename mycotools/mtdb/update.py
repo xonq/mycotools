@@ -71,6 +71,15 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# exit status for an invalid argument combination; matches argparse's own
+# usage-error status so every bad invocation of `mtdb update` exits alike
+USAGE_ERROR = 2
+
+# metadata reports acquired per `datasets` call. Reports are KB-scale, so this
+# is sized far above the genome chunk (`--chunk`); the CLI and every function
+# default share this one value
+DEFAULT_REPORT_CHUNK = 10000
+
 
 def _read_ledger(file_path, comment="#"):
     """Return the meaningful lines of a ledger/sidecar file.
@@ -157,38 +166,71 @@ def gen_config(
     return config
 
 
-def init_db(init_dir, date, kingdom, nonpublished, jgi, rank2lineages):
-    """Initialize database in `init_dir`"""
+def load_config(mycodb_root=None):
+    """Load an MTDB's persistent configuration (`<root>/config/mtdb.json`).
 
-    if Path(init_dir).is_dir():
-        init_dir += "mycotoolsdb/"
+    `mycodb_root` defaults to the linked database (`$MYCODB/..`)."""
+    if mycodb_root is None:
+        if "MYCODB" not in os.environ:
+            raise FileNotFoundError("MTDB not linked. Link via `mtdb -i <MTDB_DIR>`")
+        mycodb_root = format_path("$MYCODB/..")
+    if not mycodb_root.endswith("/"):
+        mycodb_root += "/"
+    config_path = mycodb_root + "config/mtdb.json"
+    if not Path(config_path).is_file():
+        raise FileNotFoundError(
+            f"corrupted MycotoolsDB - no configuration found at {config_path}"
+        )
+    config = read_json(config_path)
+    # LEGACY installs predate lineage constraints
+    config.setdefault("lineage_constraints", {})
+    return config
+
+
+def resolve_init_root(init_dir):
+    """Resolve `--init <DIR>` to the MTDB root directory (trailing `/`).
+
+    An existing MTDB root (it holds `config/mtdb.json`) is used as-is, so a
+    resumed initialization lands where the first attempt did; any other
+    existing directory gets a `mycotoolsdb/` subdirectory; a path that does not
+    exist yet becomes the root itself."""
+    init_dir = format_path(init_dir, force_dir=True)
+    if Path(init_dir + "config/mtdb.json").is_file():
+        return init_dir
+    elif Path(init_dir).is_dir():
+        return init_dir + "mycotoolsdb/"
+    return init_dir
+
+
+def init_db(init_dir, date, kingdom, nonpublished, jgi, rank2lineages):
+    """Initialize, or resume initializing, the MTDB rooted at `init_dir`.
+
+    `init_dir` is the root from `resolve_init_root`. A root that already holds a
+    configuration (an interrupted initialization) keeps it; otherwise one is
+    generated from the arguments. Returns the empty starting database, the
+    run's log directory, and the configuration."""
     if not init_dir.endswith("/"):
         init_dir += "/"
 
-    config_path = init_dir + "config/mtdb.json"
-    config = {}
-    # MTDB is already linked, may be the same as the current init
-    if "MYCODB" in os.environ:
-        if Path(config_path).is_file():
-            config = read_json(format_path(config_path))
-            # for LEGACY installs:
-            if "lineage_constraints" not in config:
-                config["lineage_constraints"] = {}
-        elif not init_dir:
-            raise FileNotFoundError(f"no configuration found at {config_path}")
-        # the persistent config options (--nonpublished/--mycocosm) are barred
-        # after initialization above, so a non-init run leaves the on-disk
-        # config untouched; `mtdb configure` is what edits it now
-        if init_dir != format_path(os.environ["MYCODB"] + "../../"):
-            logger.error("MTDB linked. Unlink via `mtdb -u`")
+    # a linked MTDB may only be (re)initialized in place
+    if os.environ.get("MYCODB"):
+        linked_root = os.path.realpath(format_path("$MYCODB/.."))
+        if not Path(linked_root, "mtdb").is_dir():
+            # the linked MTDB was deleted/moved: nothing to protect, and the
+            # link is replaced once this initialization connects
+            logger.warning("Ignoring stale MTDB link to missing %s", linked_root)
+        elif os.path.realpath(init_dir) != linked_root:
+            logger.error(
+                "MTDB linked at %s. Unlink via `mtdb -u` to initialize elsewhere",
+                linked_root,
+            )
             sys.exit(175)
+
+    config_path = init_dir + "config/mtdb.json"
+    if Path(config_path).is_file():
+        # resuming: the persisted options win; `mtdb configure` edits them
+        config = load_config(init_dir)
     else:
-        envs = {
-            "MYCOFNA": init_dir + "data/fna",
-            "MYCOFAA": init_dir + "data/faa",
-            "MYCOGFF3": init_dir + "data/gff3",
-            "MYCODB": init_dir + "mtdb/",
-        }
         config = gen_config(
             branch=kingdom,
             forbidden="$MYCODB/log/forbidden.tsv",
@@ -196,36 +238,28 @@ def init_db(init_dir, date, kingdom, nonpublished, jgi, rank2lineages):
             jgi=jgi,
             rank2lineages=rank2lineages,
         )
-        os.environ["MYCODB"] = init_dir + "mtdb/"
+        config["nonpublished"] = parse_nonpublished(kingdom, nonpublished, config)
 
-    nonpublished = parse_nonpublished(kingdom, nonpublished, config)
-    config["nonpublished"] = nonpublished
-
-    new_dirs = [
-        init_dir + "data/",
-        init_dir + "config/",
-        init_dir + "data/fna/",
-        init_dir + "data/faa/",
-        init_dir + "mtdb",
-        init_dir + "data/gff3/",
-        init_dir + "log/",
-        init_dir + "data/db/",
-    ]
     output = prep_output(init_dir, cd=True)
     if not output.endswith("/"):
         output += "/"
-    for new_dir in new_dirs:
-        if not Path(new_dir).is_dir():
-            Path(new_dir).mkdir()
+    for new_dir in ("data/fna", "data/faa", "data/gff3", "data/db", "config", "mtdb", "log"):
+        Path(output + new_dir).mkdir(parents=True, exist_ok=True)
+
+    os.environ.update(
+        {
+            "MYCOFNA": output + "data/fna/",
+            "MYCOFAA": output + "data/faa/",
+            "MYCOGFF3": output + "data/gff3/",
+            "MYCODB": output + "mtdb/",
+        }
+    )
 
     new_db_path = output + "mtdb/" + mtdb_sql.PRIMARY_DB_NAME
     if not Path(new_db_path).is_file():
         mtdb().to_sql(new_db_path)
 
-    for env in envs:
-        os.environ[env] = envs[env]
     new_init_db = db2df(mtdb())  # initialize a new database
-
     write_json(config, config_path, indent=1)
 
     return new_init_db, f"{output}log/{date}/", config
@@ -455,7 +489,7 @@ def dwnld_data_reports(
     accs,
     out_dir,
     api=None,
-    report_chunk=1000,
+    report_chunk=DEFAULT_REPORT_CHUNK,
     max_attempts=3,
     exit_code=11,
     label="GenBank",
@@ -592,7 +626,7 @@ def prep_taxa_cols(
     api=None,
     acc2org={},
     max_attempts=3,
-    report_chunk=1000,
+    report_chunk=DEFAULT_REPORT_CHUNK,
 ):
 
     skip_prep = list(acc2org.keys())
@@ -636,7 +670,9 @@ def prep_taxa_cols(
 
 def prep_jgi_cols(jgi_df, name_col="name"):
 
-    jgi_df["publication(s)"] = jgi_df["publication(s)"].astype(str)
+    # fillna first: under pandas>=3 `astype(str)` keeps missing values as NaN
+    # (the new `str` dtype) rather than stringifying them to 'nan'
+    jgi_df["publication(s)"] = jgi_df["publication(s)"].fillna("").astype(str)
     for i, row in jgi_df.iterrows():
         taxa = re.sub(r"[^ a-zA-Z0-9\.]", "", row[name_col]).split()
         jgi_df.at[i, "genus"] = taxa[0].replace(".", "")
@@ -666,7 +702,7 @@ def prep_jgi_cols(jgi_df, name_col="name"):
 
 def clean_ncbi_df(
     ncbi_df_init, update_path, kingdom="Fungi", api=None, max_attempts=3,
-    report_chunk=1000
+    report_chunk=DEFAULT_REPORT_CHUNK
 ):
     ncbi_df = ncbi_df_init.rename(columns={"Assembly Accession": "assembly_acc"}).astype(str).replace(np.nan, "")
 
@@ -732,12 +768,15 @@ def clean_ncbi_df(
 
 def exec_rm_overlap(ncbi_df, todel_i):
     """Execute the removal of JGI redundancy from NCBI genomes and create a
-    DataFrame that represents the overlapping genomes"""
+    DataFrame that represents the overlapping genomes.
+
+    Returns (ncbi_df without the overlap, the overlap) -- the order both callers
+    unpack. It previously returned them swapped, so the JGI-redundant NCBI
+    genomes were downloaded and the NCBI-unique ones were discarded."""
     todel = ncbi_df.index.intersection(todel_i)
-    ncbi_jgi_overlap = pd.DataFrame(columns=ncbi_df.columns)
     ncbi_jgi_overlap = ncbi_df.loc[todel]
     ncbi_df = ncbi_df.drop(todel)
-    return ncbi_jgi_overlap, ncbi_df
+    return ncbi_df, ncbi_jgi_overlap
 
 
 def rm_ncbi_overlap(ncbi_df, mycocosm_df, jgi2ncbi, fails=set(), acc2meta={}, api=3):
@@ -773,12 +812,21 @@ def rm_ncbi_overlap(ncbi_df, mycocosm_df, jgi2ncbi, fails=set(), acc2meta={}, ap
                 submitter = acc2meta[row["assembly_acc"]]["submitter"]
             else:
                 ass_uid = esearch_ncbi(row["assembly_acc"], "assembly", "assembly")
-                if not ass_uid:
+                if ass_uid is None:
+                    # NCBI unreachable, not "no hit": `fails` is persisted as
+                    # supported (NCBI-unique) genomes, so leave it out and let
+                    # the next run check it again
+                    continue
+                elif not ass_uid:
                     fails.add(row["assembly_acc"])
                     continue
-                ncbi_df.at[i, "uid"] = ass_uid
                 # this is a huge bottleneck, taking approximately 1s per query
-                summary = esummary_ncbi(max(ass_uid), "assembly")
+                try:
+                    # UIDs are strings; compare numerically for the newest
+                    summary = esummary_ncbi(max(ass_uid, key=int), "assembly")
+                except RuntimeError as error:
+                    logger.warning(f"{row['assembly_acc']}: {error}; skipped")
+                    continue
                 ass_name_prep = summary["DocumentSummarySet"]["DocumentSummary"][0][
                     "AssemblyName"
                 ]
@@ -1121,7 +1169,7 @@ def ref_update(
     try:
         ncbi_db = db2df(update_path + date + ".ncbi.predb2.mtdb")
     except pd.errors.EmptyDataError:
-        ncbi_db = pd.DataFrame({x: [] for x in refdbncbi.keys()})
+        ncbi_db = pd.DataFrame({x: [] for x in mtdb.columns})
     if len(ncbi_db) > 0:
         #        df2db(ncbi_db, ncbi_db_path)
         new_db = pd.concat([new_db, ncbi_db])
@@ -1258,7 +1306,7 @@ def rogue_update(
     remove=True,
     lineage_constraints={},
     chunk=25,
-    report_chunk=1000,
+    report_chunk=DEFAULT_REPORT_CHUNK,
     tape_wait=None,
 ):
     """Initialize/update a standalone primary MTDB"""
@@ -1839,10 +1887,10 @@ def set_kingdom_options(config, jgi_token):
     return jgi_token, group, taxon, rank
 
 
-def prep_predb_opts(predb, rerun_failed):
+def prep_predb_opts(predb, orig_db, update_path, cpus, rerun_failed):
     add_predb = read_predb(predb)
     add_mtdb, init_failed = predb2mtdb(
-        add_predb, orig_db, update_path, cpus=cpu, remove=False, spacer="\t\t"
+        add_predb, orig_db, update_path, cpus=cpus, remove=False, spacer="\t\t"
     )
     if init_failed:
         if not rerun_failed:
@@ -1882,7 +1930,7 @@ def add2mtdb(add_mtdb, date, ncbi_api, taxon, rank):
     if gff_fail or fna_fail or faa_fail:
         raise FileNotFoundError()
 
-    add_mtdb["aquisition_date"] = [date for x in add_mtdb["ome"]]
+    add_mtdb["acquisition_date"] = [date for x in add_mtdb["ome"]]
     # make date the acquisition time
     orig_mtdb = mtdb(primary_db())
     update_path = format_path("$MYCODB/../" + "log/" + date + "/")
@@ -2027,9 +2075,10 @@ def main():
     run_args.add_argument(
         "--report_chunk",
         type=int,
-        default=10000,
+        default=DEFAULT_REPORT_CHUNK,
         help="Metadata reports to acquire per datasets call; these are far "
-        + "smaller than genomes, so this is sized above --chunk; DEFAULT: 500",
+        + "smaller than genomes, so this is sized above --chunk; DEFAULT: "
+        + str(DEFAULT_REPORT_CHUNK),
     )
     run_args.add_argument(
         "--tape_wait",
@@ -2047,6 +2096,15 @@ def main():
     )
     args = parser.parse_args()
     setup_logging(verbose=getattr(args, "verbose", False))
+
+    # reject bad invocations before the dependency check, banner, or login
+    try:
+        error_handle_args(args)
+        kingdom = determine_kingdom(args.kingdom)
+        rank2lineages = parse_lineages(args.lineage, args.rank)
+    except (ValueError, KeyError) as exc:
+        logger.error(exc.args[0] if exc.args else str(exc))
+        return USAGE_ERROR
 
     args_dict = {
         "Primary MTDB": primary_db(verbose=False),
@@ -2068,13 +2126,23 @@ def main():
 
     find_execs(["datasets"], exit={"datasets"})
     start_time = intro("Update MycotoolsDB", args_dict)
+    try:
+        return run_update(args, kingdom, rank2lineages)
+    finally:
+        outro(start_time, exit=False)
 
-    error_handle_args(args)
-    kingdom = determine_kingdom(args.kingdom)
-    rank2lineages = parse_lineages(args.lineage, args.rank)
-    ncbi_api, jgi_token = gather_login(args.mycocosm, args.jgi_token)
 
-    db_path = primary_db()
+def run_update(args, kingdom, rank2lineages):
+    """Execute a validated `mtdb update` invocation; returns the exit status."""
+    if args.init:
+        config = None
+        want_jgi = bool(args.mycocosm)
+    else:
+        # MycoCosm is opted into at initialization and persisted in the config
+        config = load_config()
+        want_jgi = bool(config.get("jgi"))
+    ncbi_api, jgi_token = gather_login(want_jgi, args.jgi_token)
+
     if not args.resume or args.add:
         date = datetime.now().strftime("%Y%m%d")
     else:
@@ -2082,19 +2150,19 @@ def main():
 
     # initialize
     if args.init:
-        orig_db, update_path, config = init_db(format_path(args.init), date, kingdom, args.nonpublished, bool(jgi_token), rank2lineages)
-        mtdb_initialize(
-            format_path(args.init), init=True
-        ) 
+        init_root = resolve_init_root(args.init)
+        orig_db, update_path, config = init_db(
+            init_root, date, kingdom, args.nonpublished, bool(jgi_token), rank2lineages
+        )
+        mtdb_initialize(init_root, init=True)
+        # a resumed initialization keeps its persisted MycoCosm opt-in
+        if config.get("jgi") and not jgi_token:
+            ncbi_api, jgi_token = gather_login(True, args.jgi_token)
     # load existing database
     else:
-        try:
-            output = format_path("$MYCODB/..")
-        except KeyError:
-            raise FileNotFoundError("MTDB not linked. Link via `mtdb -i <DB_PATH>`")
+        output = format_path("$MYCODB/..")
         update_path = output + "log/" + date + "/"
         orig_db = db2df(primary_db())
-        config = import_config(None, kingdom, args.nonpublished, bool(jgi_token), rank2lineages)
 
     if not Path(update_path).is_dir():
         Path(update_path).mkdir()
@@ -2118,7 +2186,9 @@ def main():
     # add finalized DB
     if args.add or args.predb:  # add predb2mtdb 2 master database
         if args.predb:
-            add_mtdb = prep_predb_opts(format_path(args.predb), args.failed)
+            add_mtdb = prep_predb_opts(
+                format_path(args.predb), orig_db, update_path, args.cpu, args.failed
+            )
         else:
             add_mtdb = mtdb(format_path(args.add))
         add2mtdb(add_mtdb, date, ncbi_api, taxon, rank)
@@ -2126,7 +2196,7 @@ def main():
 
     # update w/a reference
     if args.reference:
-        ref_db = mtdb(format_path(reference), add_paths=False)
+        ref_db = mtdb(format_path(args.reference), add_paths=False)
         if any(not x for x in ref_db["published"]) and not config["nonpublished"]:
             logger.warning(
                 "nonpublished data detected in reference and will be ignored"
@@ -2135,7 +2205,7 @@ def main():
             ref_db,
             update_path,
             date,
-            failed,
+            args.failed,
             jgi_token,
             config,
             ncbi_api,
@@ -2188,8 +2258,7 @@ def cli():
     # BioPython (Bio.Entrez) raises a UserWarning when Entrez.email is unset;
     # silence it so update output stays readable.
     warnings.filterwarnings("ignore", category=UserWarning, module=r"Bio(\.|$)")
-    exit_code = main()
-    outro(start_time)
+    sys.exit(main())
 
 
 if __name__ == "__main__":

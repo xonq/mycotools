@@ -7,7 +7,7 @@ import argparse
 import multiprocessing as mp
 from mycotools.lib.biotools import gff2list, list2gff
 from mycotools.lib.dbtools import primary_db, load_omes, omes_from_accessions
-from mycotools.lib.kontools import format_path, stdin2str, setup_logging
+from mycotools.lib.kontools import format_path, mk_output, stdin2str, setup_logging
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,7 @@ def cli():
     parser.add_argument(
         "-c",
         "--column",
+        type=int,
         default=1,
         help="Accssions column for -i (1 indexed). DEFAULT: 1",
     )
@@ -144,7 +145,7 @@ def cli():
         gff_lists = db_main(db, accs, cpus=args.cpu)
     # otherwise just use what is available
     else:
-        gff_lists = gff_main(gff_data, accs)
+        gff_lists = gff_main(format_path(args.gff), accs)
 
     # if there is an inputted accession, then print the output to stdout
     if args.accession:
@@ -152,7 +153,7 @@ def cli():
     # if it is specified output, open a folder for it
     elif args.ome:
         output = mk_output(str(Path.cwd()) + "/", "acc2gff")
-        for ome in gff_strs:
+        for ome in gff_lists:
             if gff_lists[ome]:
                 with open(output + ome + ".accs.gff3", "w") as out:
                     out.write(list2gff(gff_lists[ome]))

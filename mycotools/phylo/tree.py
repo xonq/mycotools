@@ -22,6 +22,7 @@ from mycotools.lib.kontools import (
     mk_output,
     multisub,
     setup_logging,
+    stdin2str,
 )
 from mycotools.lib.biotools import fa2dict, dict2fa
 from pathlib import Path
@@ -426,7 +427,7 @@ def prep_fasta_path_input(fasta_path, output_dir):
     # start from a directory of fastas
     elif Path(fasta_path).is_dir():
         if not output_dir:
-            out_dir = mk_output(output_dir_prep, "phylo_tree")
+            out_dir = mk_output(str(Path.cwd()) + "/", "phylo_tree")
         else:
             if not Path(output_dir).is_dir():
                 Path(output_dir).mkdir()

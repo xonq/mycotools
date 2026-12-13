@@ -240,24 +240,6 @@ def rd_dmnd_distmtx(outputFile, minVal, pid=True):
     return distance_matrix  # , outMatrix
 
 
-def scikitaggd(distance_matrix, maxDist=0.6, linkage="single"):
-    """Performs agglomerative clustering and extracts the cluster labels, then sorts according to
-    cluster number. In the future, this will also extract a Newick tree."""
-
-    clustering = AgglomerativeClustering(
-        affinity="precomputed",
-        distance_threshold=maxDist,
-        n_clusters=None,
-        linkage=linkage,
-    ).fit(distance_matrix)
-
-    i = iter(distance_matrix.columns)
-    clusters = {next(i): x for x in clustering.labels_}
-    clusters = {k: v for k, v in sorted(clusters.items(), key=lambda item: item[1])}
-
-    return clusters
-
-
 def get_newick(node, newick, parentdist, leaf_names):
     """Code from https://stackoverflow.com/questions/28222179/save-dendrogram-to-newick-format
     adopted from @jfn"""
@@ -281,20 +263,6 @@ def get_cluster_labels(labels, clusters):
     clusters = {
         k: v for k, v in sorted(protoclusters.items(), key=lambda item: item[1])
     }
-
-    return clusters
-
-
-def run_mcl(distMat, inflation):
-
-    key2gene = {i: v for i, v in enumerate(list(distMat.keys()))}
-    npMat = distMat.to_numpy()
-    result = mc.run_mcl(npMat, inflation=inflation)
-    protoClusters = mc.get_clusters(result)
-
-    clusters = {}
-    for i, keys in enumerate(protoClusters):
-        clusters = {**clusters, **{key2gene[key]: i for key in keys}}
 
     return clusters
 
@@ -326,13 +294,6 @@ def dmnd_main(fa_path, minVal, output_dir, distFile, pid=True, verbose=False, cp
     )
     shutil.move(distFile + ".tmp", distFile)
     distance_matrix = rd_dmnd_distmtx(distFile, minVal, pid=pid)
-    return distance_matrix
-
-
-def usrch_main(fasta, min_id, output, cpus=1, verbose=False):
-    logger.debug("usearch aligning")
-    runUsearch(fasta, output + ".dist", str(1 - min_id), cpus, verbose)
-    distance_matrix = rd_usrch_distmtx(output + ".dist")
     return distance_matrix
 
 
@@ -390,7 +351,7 @@ def cluster_iter_mmseqs(
     cpus=1,
 ):
 
-    oldDirection, attempt = None, 0
+    oldDirection, ofocal_len, attempt = None, None, 0
     if focal_gene:
         res_base = params["dir"] + "working/" + focal_gene
     else:
@@ -458,7 +419,7 @@ def cluster_iter_mmseqs(
         if oldDirection:  # if there is an older iteration
             if direction != oldDirection:  # if the direction switched
                 diff_len = ofocal_len - focal_len
-                if oldDirection * -1 == diff_len / abs(diff_len):
+                if diff_len and oldDirection * -1 == diff_len / abs(diff_len):
                     # percent ID change is congruent with the size change, which should
                     # not be the case, i.e. decreasing % ID shouldn't decrease
                     # module size
@@ -485,6 +446,8 @@ def cluster_iter_mmseqs(
             exit_code = 1
         #         clus_const += (interval*direction)
 
+        # remembered so a direction switch can compare against the last size
+        ofocal_len = focal_len
         oclus_var = copy.copy(clus_var)
         clus_var += interval * direction
 
@@ -661,7 +624,7 @@ def main(
     if not Path(str(Path(output).parent) + "/working/").is_dir():
         Path(str(Path(output).parent) + "/working/").mkdir()
 
-    if search_program in {"usearch", "diamond"}:
+    if search_program == "diamond":
         algorithm = "hierarchical"
         dist_path = output + ".dist"
     else:
@@ -700,29 +663,21 @@ def main(
             "dir": str(Path(output).parent) + "/",
         }
         if Path(log_dict["distance_matrix"]).is_file():
-            if search_program == "usearch":
-                param_dict["dist"] = rd_usrch_distmtx(log_dict["distance_matrix"])
-            else:
-                param_dict["dist"] = rd_dmnd_distmtx(
-                    log_dict["distance_matrix"], clus_const, pid=pid
-                )
+            param_dict["dist"] = rd_dmnd_distmtx(
+                log_dict["distance_matrix"], clus_const, pid=pid
+            )
         else:
-            if search_program == "diamond":  # elif if above lines not highlighted
-                if not dmnd_dir:
-                    dmnd_dir = str(Path(log_dict["distance_matrix"]).parent) + "/"
-                param_dict["dist"] = dmnd_main(
-                    fa_path,
-                    clus_const,
-                    dmnd_dir,
-                    log_dict["distance_matrix"],
-                    pid=pid,
-                    verbose=verbose,
-                    cpus=cpus,
-                )
-            elif search_program == "usearch":
-                param_dict["dist"] = usrch_main(
-                    fa_path, clus_const, output, cpus, verbose
-                )
+            if not dmnd_dir:
+                dmnd_dir = str(Path(log_dict["distance_matrix"]).parent) + "/"
+            param_dict["dist"] = dmnd_main(
+                fa_path,
+                clus_const,
+                dmnd_dir,
+                log_dict["distance_matrix"],
+                pid=pid,
+                verbose=verbose,
+                cpus=cpus,
+            )
     else:
         param_dict = {
             "fa": fa_path,
@@ -825,9 +780,10 @@ def cli():
     parser.add_argument(
         "-a",
         "--alignment",
-        help='Alignment software {"mmseqs", "diamond", "usearch"}; '
-        + "diamond and usearch call hierarchical clustering. "
+        help='Alignment software {"mmseqs", "diamond"}; '
+        + "diamond calls hierarchical clustering. "
         + "DEFAULT: mmseqs",
+        choices=["mmseqs", "diamond"],
         default="mmseqs",
     )
     parser.add_argument(
@@ -900,7 +856,7 @@ def cli():
 
     #    if args.refine and not args.max_seq:
     #       eprint('\nERROR: --max_seq required for refinement', flush = True)
-    if args.alignment in {"diamond", "usearch"}:
+    if args.alignment == "diamond":
         if args.linkage not in {
             "complete",
             "average",
@@ -937,13 +893,11 @@ def cli():
         logger.error("Invalid alignment software")
         sys.exit(2)
 
-    find_execs([args.alignment.split()[0]], exit=set(args.alignment.split()[0]))
+    find_execs([args.alignment.split()[0]], exit={args.alignment.split()[0]})
     interval = args.interval
     if args.interval < 0 or args.interval > 1:
         logger.error("--interval must be between 0 and 1")
 
-    #    if args.iterative and args.alignment in {'diamond', 'usearch'}:
-    #       clus_var = 1 - args.cluster_constant
     if (
         1 - args.cluster_variable <= args.cluster_constant
         and args.alignment != "mmseqs"

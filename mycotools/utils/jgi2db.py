@@ -1,16 +1,13 @@
 #! /usr/bin/env python3
 
 import logging
-import os
 import re
 import sys
 import copy
 import datetime
-import argparse
 import pandas as pd
 import numpy as np
-from mycotools.lib.kontools import intro, outro, setup_logging
-from mycotools.lib.dbtools import db2df, df2db, read_log, log_editor
+from mycotools.lib.dbtools import read_log, log_editor
 from mycotools.download.jgi import main as jgi_dwnld
 from pathlib import Path
 
@@ -417,114 +414,3 @@ def main(
             jgi_premtdb_df.at[i, "published"] = 1
 
     return jgi_premtdb_df, new_ref_db.reset_index(), failed, deferred
-
-
-def cli():
-
-    mycoCosmURL = (
-        "https://mycocosm.jgi.doe.gov/ext-api/mycocosm/catalog/"
-        + "download-group?flt=&seq=all&pub=all&grp=fungi&srt=released&ord=desc"
-    )
-    parser = argparse.ArgumentParser(
-        description=" Downloads or imports MycoCosm table."
-        + " Downloads files and outputs a mycotools `.db` of novel JGI downloads relative to"
-        + " a reference `.db`. Can also begin a new `.db`"
-    )
-    parser.add_argument(
-        "-l",
-        "--login",
-        help=r'Login file: "<JGI session token>\n<NCBI API key>"',
-    )
-    parser.add_argument("-d", "--database", help="Existing myctools `.db` to reference")
-    parser.add_argument(
-        "-m",
-        "--mycocosm",
-        default=mycoCosmURL,
-        help="MycoCosm master table path / URL. This may change from time to time "
-        + "DEFAULT: "
-        + mycoCosmURL,
-    )
-    parser.add_argument(
-        "-u",
-        "--update",
-        help="Download potential JGI updates for existing omes "
-        "- NOT FUNCTIONAL FOR DATABASE SAFETY",
-        default=False,
-        action="store_true",
-    )
-    parser.add_argument(
-        "-o", "--output", help="Output directory. DEFAULT: Current date"
-    )
-    parser.add_argument(
-        "-a",
-        "--assembly",
-        default=True,
-        action="store_false",
-        help="Do not download assemblies.",
-    )
-    parser.add_argument(
-        "-p",
-        "--proteome",
-        default=True,
-        action="store_false",
-        help="Do not download proteomes.",
-    )
-    parser.add_argument(
-        "-g", "--gff", default=True, action="store_false", help="Do not download gff3s."
-    )
-    parser.add_argument(
-        "-r",
-        "--repeatmasked",
-        default=True,
-        action="store_false",
-        help="Download nonmasked assemblies.",
-    )
-
-    args = parser.parse_args()
-    setup_logging(verbose=getattr(args, "verbose", False))
-
-    args_dict = {
-        "Preexisting db": args.database,
-        "MycoCosm Table": args.mycocosm,
-        "Assemblies": args.assembly,
-        "RepeatMasked": args.repeatmasked,
-        "Proteomes": args.proteome,
-        ".gff3's": args.gff,
-    }
-
-    start_time = intro("jgi2db", args_dict)
-    if args.output:
-        output = os.path.abspath(args.output)
-    else:
-        output = start_time.strftime("%Y%m%d") + "_jgi2db"
-    if not Path(output).is_dir():
-        Path(output).mkdir()
-
-    if args.login:
-        with open(args.login, "r") as raw:
-            prep = raw.read()
-        data = [x.split("\t") for x in prep.split("\n")]
-        apikey = None
-        if len(data) > 1 and data[1]:
-            # NCBI API key is the last field of the second line; a legacy
-            # leading NCBI email column (now unused) is tolerated
-            api_field = data[1][-1]
-            if api_field != "":
-                apikey = api_field
-
-    ref_db = db2df(format_path(args.database))
-    jgi_df = main(args.mycocosm, refdb, output)
-
-    df2db(jgi_df, output + "/new.db")
-    logger.debug(
-        "Success! "
-        + str(len(jgi_df))
-        + " added to database\n \
-            Run updateDB to confirm and finish update."
-    )
-
-    outro(start_time)
-
-
-if __name__ == "__main__":
-    cli()

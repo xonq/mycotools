@@ -420,7 +420,7 @@ def main(
                 write_hgs,
                 (
                     (hg, genes, wrk_dir, hg_seq_dir)
-                    for hg, genes in hg2genes.items()
+                    for hg, genes in hg2gene.items()
                     if not Path(f"{hg_seq_dir}{hg}.faa").is_file()
                 ),
             )

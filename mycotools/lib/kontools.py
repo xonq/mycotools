@@ -588,12 +588,19 @@ def format_path(path, force_dir=False):
             else:
                 if Path(path).is_dir():
                     path += "/"
-            if not path.startswith("/"):
-                path = str(Path.cwd()) + "/" + path
+        # absolute in both branches: a relative `force_dir` path would otherwise
+        # be persisted as-is (e.g. into ~/.mycotools/config.json) and silently
+        # re-anchor to whatever the working directory is later
+        if not path.startswith("/"):
+            path = str(Path.cwd()) + "/" + path
 
         path = path.replace("/./", "/")
         while "/../" in path:
             path = re.sub(r"[^/]+/\.\./(.*)", r"\1", path)
+        # a trailing `..` on a path that does not exist (so never gained a
+        # trailing `/` above) is not caught by the loop
+        if path.endswith("/.."):
+            path = re.sub(r"[^/]+/\.\.$", "", path)
 
     return path
 
@@ -633,34 +640,6 @@ def collect_dirs(input_glob, recursive=False):
 
     in_dirs = glob.glob(input_glob, recursive=recursive)
     return [dir_ for dir_ in in_dirs if Path(dir_).is_dir()]
-
-
-def dict_split(Dict, factor):
-    """
-    Inputs: a dictionary `Dict`, and an integer `factor` to split by
-    Outputs: a list of split dictionaries `list_dict`
-    Split dictionary keys into a numpy array via the factor. For each
-    key, append a new dictionary to the output list and populate it
-    with the list of keys within that factor. The last entry will be
-    whatever amount is leftover.
-    """
-
-    list_dict = []
-    keys_list = np.array_split(list(Dict.keys()), factor)
-
-    try:
-        for keys in keys_list:
-            list_dict.append({})
-            for key in keys:
-                list_dict[-1][key] = Dict[key]
-    except TypeError:
-        list_dict = []
-        for keys in keys_list:
-            list_dict.append({})
-            for key in keys:
-                list_dict[-1][tuple(key)] = Dict[tuple(key)]
-
-    return list_dict
 
 
 def sys_start(args, usage, min_len, dirs=[], files=[]):
@@ -741,10 +720,12 @@ def intro(script_name, args_dict, credit="", log=False, stdout=True):
     return start_time
 
 
-def outro(start_time, log=False, stdout=True):
+def outro(start_time, log=False, stdout=True, exit=True):
     """
     Inputs: start time string formatted YYYYmmdd, log path
-    Outputs: prints execution time and exits with 0 status
+    Outputs: prints execution time and, unless `exit` is False, exits with 0
+    status. Pass exit=False from a `finally` block so an error is not masked
+    as success and the caller controls the exit status.
     """
 
     end_time = datetime.now()
@@ -760,7 +741,8 @@ def outro(start_time, log=False, stdout=True):
 
     logger.info(out_str)
 
-    sys.exit(0)
+    if exit:
+        sys.exit(0)
 
 
 def prep_output(output, mkdir=True, require_newdir=False, cd=False):

@@ -21,6 +21,8 @@ def parse_args(args):
         True,
     )
     allowable = {"_", "-", "!", "`", ",", ".", "~", "'", '"'}
+    # characters the user asked to strip, on top of main()'s defaults
+    forbidden = []
 
     valid_ranks = {"kingdom", "subphylum", "phylum", "class", "order", "family"}
     tax, rank = False, None
@@ -37,19 +39,19 @@ def parse_args(args):
                 logger.error("--taxonomy not in " + str(valid_ranks))
                 sys.exit(10)
             tax = False
-        elif "-" in arg:
-            if arg in {"-t", "--t", "--taxonomy"}:
-                tax = True
-                continue
-            else:
-                logger.error("invalid argument `-`")
-                sys.exit(11)
+        elif arg in {"-t", "--t", "--taxonomy"}:
+            tax = True
+            continue
+        # a database path may itself contain "-", so files are checked first
         elif Path(format_path(arg)).is_file():
             if not go_on:
                 logger.error("multiple files")
             db = mtdb(arg)
             go_on = False
             continue
+        elif "-" in arg:
+            logger.error("invalid argument `-`")
+            sys.exit(11)
 
         for let in arg:
             if let == "g":
@@ -73,7 +75,17 @@ def parse_args(args):
     with open(args[1], "r") as raw_input:
         data_input = raw_input.read()
 
-    return db, data_input, genus, species, strain, ome_code, alternative, rank
+    return (
+        db,
+        data_input,
+        genus,
+        species,
+        strain,
+        ome_code,
+        alternative,
+        rank,
+        forbidden,
+    )
 
 
 def main(
@@ -85,9 +97,11 @@ def main(
     ome_code=None,
     alternative=None,
     rank=None,
+    extra_forbidden=(),
 ):
     """Python entry point for converting MTDB genome accessions to taxonomic
-    metadata"""
+    metadata. `extra_forbidden` characters are stripped from names in addition
+    to the defaults."""
 
     # forbidden characters
     forbidden = [
@@ -116,6 +130,7 @@ def main(
         "$",
         "~",
     ]
+    forbidden.extend(x for x in extra_forbidden if x not in forbidden)
 
     db = db.set_index()
     ome2name = {}
@@ -170,8 +185,10 @@ def cli():
         + ' | "a" no source accession'
     )
     args = sys_start(sys.argv, usage, 2, files=[sys.argv[1]])
-    db, data_input, g, sp, st, ome_code, alt, rank = parse_args(args)
-    data_output = main(db, data_input, g, sp, st, ome_code, alt, rank=rank)
+    db, data_input, g, sp, st, ome_code, alt, rank, forbidden = parse_args(args)
+    data_output = main(
+        db, data_input, g, sp, st, ome_code, alt, rank=rank, extra_forbidden=forbidden
+    )
     print(data_output, flush=True)
     sys.exit(0)
 

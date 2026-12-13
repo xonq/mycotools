@@ -10,25 +10,31 @@ whole genomes, so it is deliberately *not* exercised here. Instead these tests
 cover the layers a user actually drives through command-line arguments, which
 run before any login/network is touched:
 
-  * ``control_flow`` argument validation (the mutually-exclusive / required-flag
-    guards that ``sys.exit`` with distinct codes). ``login_check`` is guarded by
-    ``if not ncbi_api`` and every validation guard fires *before* that line,
-    so passing a dummy ``ncbi_api`` keeps these tests fully offline.
+  * Argument validation. ``main()`` validates through three pure helpers that
+    raise rather than exit: ``error_handle_args`` (mutually-exclusive /
+    required-flag guards), ``determine_kingdom`` and ``parse_lineages``.
   * The argparse CLI surface (``python -m mycotools.mtdb.update``): help,
     unknown flags, and type-checked options all exit at the parser, before the
-    ``datasets`` dependency check or ``control_flow``.
+    ``datasets`` dependency check or validation.
   * The login-free helper "modules" the script is built from, driven with the
-    committed ``test/ust.mtdb`` fungal database and an in-code lineage filter
-    (as permitted by the task): config generation, internal dereplication,
-    genus-only lineage constraint extraction, and the ledger/sidecar parsers.
+    committed ``test/ust.mtdb`` fungal database and an in-code lineage filter:
+    config generation, internal dereplication, genus-only lineage constraint
+    extraction, and the ledger/sidecar parsers.
+  * ``main()``/``init_db`` orchestration with the network stages stubbed out.
+    Those currently crash on undefined names; each is a strict ``xfail``
+    (``raises=`` the exact error) that turns XPASS once the bug is fixed,
+    signalling that the marker should be dropped.
 
 Run with::
 
     micromamba run -n mycotools pytest test/update_mtdb/ -v
 
 All tests are quick (no downloads, no genome assimilation) and require no JGI or
-NCBI credentials.
+NCBI credentials. ``conftest.py`` points ``HOME`` at a throwaway directory so the
+real ``~/.mycotools/config.json`` is never read or written.
 """
+import argparse
+import json
 import os
 import sys
 import subprocess
@@ -39,7 +45,9 @@ import pandas as pd
 import pytest
 
 import mycotools.mtdb.update as u
-from mycotools.lib.dbtools import db2df
+from mycotools.lib import mtdb_sql
+from mycotools.lib import dbtools
+from mycotools.lib.dbtools import db2df, mtdb
 
 
 # --------------------------------------------------------------------------- #
@@ -54,7 +62,7 @@ def offline_env(monkeypatch):
     """Force the login-free branches for every test.
 
     * Removing ``MYCODB`` makes ``primary_db()`` return ``None`` and keeps
-      ``control_flow`` out of the "already initialized" config path.
+      ``init_db`` out of the "already linked" config path.
     * ``MYCOFNA``/``MYCOFAA``/``MYCOGFF3`` are only ever string-concatenated by
       the pandas MTDB machinery (``pd2mtdb``/``db2df``); dummy prefixes satisfy
       them without any filesystem or network access.
@@ -71,127 +79,149 @@ def tmp_ledger_dir():
         yield Path(d)
 
 
+@pytest.fixture
+def restore_environ():
+    """Snapshot/restore os.environ for code that exports MYCO* directly
+    (``init_db``/``mtdb_initialize`` bypass monkeypatch)."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
 # --------------------------------------------------------------------------- #
-# control_flow argument validation
+# argument validation: error_handle_args / determine_kingdom / parse_lineages
 # --------------------------------------------------------------------------- #
-# control_flow positional signature (see mtdb.update.control_flow):
-#   init, update, reference, add, taxonomy, predb, save, nonpublished,
-#   ncbi_only, lineage, rank, kingdom, failed, forbidden, resume, no_md5, cpu
-_CF_DEFAULTS = dict(
+# the attributes error_handle_args reads off the parsed argparse Namespace
+_ARG_DEFAULTS = dict(
     init=None,
     update=False,
     reference=None,
     add=None,
     taxonomy=False,
     predb=None,
-    save=False,
     nonpublished=False,
-    ncbi_only=False,
+    mycocosm=False,
     lineage=None,
     rank=None,
-    kingdom="fungi",
-    failed=False,
-    forbidden=False,
-    resume=None,
-    no_md5=False,
-    cpu=1,
-    # dummy credential -> skips login_check() entirely
-    ncbi_api="0123456789abcdef",
 )
 
 
-def _run_control_flow(**overrides):
-    """Invoke control_flow with defaults + overrides; return its SystemExit code
-    (or ``None`` if it returned without exiting)."""
-    kwargs = dict(_CF_DEFAULTS)
+def _args(**overrides):
+    kwargs = dict(_ARG_DEFAULTS)
     kwargs.update(overrides)
-    try:
-        u.control_flow(**kwargs)
-    except SystemExit as exc:
-        return exc.code
-    return None
+    return argparse.Namespace(**kwargs)
 
 
-# Each case is a documented "user argument scenario" -> expected exit code.
-# The exit codes are the script's own contract (see control_flow).
+# Each case is a documented "user argument scenario" -> the ValueError message
+# fragment that names the offending flag(s).
 VALIDATION_CASES = [
-    # id                              overrides                                              exit
-    ("no-mode", dict(), 15),
+    # id                              overrides                                      message
+    ("no-mode", dict(), "must be specified"),
     # --predb is NOT counted as a standalone mode by the first guard, so
-    # `--predb X` on its own exits 15 (no mode), not 18.
-    ("predb-alone", dict(predb="/tmp/p.tsv"), 15),
-    ("reference-without-init", dict(reference=str(UST_MTDB)), 14),
-    ("lineage-without-rank", dict(init="/tmp/x", lineage="Ceraceosorus"), 16),
+    # `--predb X` on its own fails as "no mode", not "--predb requires --init".
+    ("predb-alone", dict(predb="/tmp/p.tsv"), "must be specified"),
+    ("reference-without-init", dict(reference=str(UST_MTDB)), "--reference requires"),
+    ("lineage-without-rank", dict(init="/tmp/x", lineage="Ceraceosorus"), "--lineage requires --rank"),
     (
         "lineage-without-init",
         dict(update=True, lineage="Ceraceosorus", rank="genus"),
-        17,
+        "--lineage requires --init",
     ),
     # --predb without --init, but with another mode set so we pass the first guard
-    ("predb-without-init", dict(update=True, predb="/tmp/p.tsv"), 18),
+    ("predb-without-init", dict(update=True, predb="/tmp/p.tsv"), "--predb requires --init"),
     (
         "predb-with-lineage",
         dict(init="/tmp/x", predb="/tmp/p.tsv", lineage="Foo", rank="genus"),
-        20,
+        "--predb and --lineage are incompatible",
     ),
     (
         "reference-plus-add",
         dict(init="/tmp/x", reference=str(UST_MTDB), add="/tmp/a.mtdb"),
-        13,
+        "--add and --reference are incompatible",
     ),
     (
         "reference-plus-predb",
         dict(init="/tmp/x", reference=str(UST_MTDB), predb="/tmp/p.tsv"),
-        19,
+        "--reference and --predb are incompatible",
     ),
-    ("invalid-kingdom", dict(update=True, kingdom="xyz"), 431),
+    # persistent options are fixed at initialization; `mtdb configure` edits them
     (
-        "lineage-rank-length-mismatch",
-        dict(init="/tmp/x", lineage="A,B", rank="genus"),
-        18,
+        "nonpublished-without-init",
+        dict(update=True, nonpublished=True),
+        "mtdb configure --nonpublished",
     ),
-    ("invalid-rank", dict(init="/tmp/x", lineage="Foo", rank="badrank"), 22),
+    ("mycocosm-without-init", dict(update=True, mycocosm=True), "mtdb configure --jgi"),
 ]
 
 
 @pytest.mark.parametrize(
-    "overrides,expected",
-    [pytest.param(o, e, id=i) for (i, o, e) in VALIDATION_CASES],
+    "overrides,message",
+    [pytest.param(o, m, id=i) for (i, o, m) in VALIDATION_CASES],
 )
-def test_control_flow_validation_exit_codes(overrides, expected):
-    """Bad argument combinations exit early with their documented codes,
-    before any login/network is attempted."""
-    assert _run_control_flow(**overrides) == expected
+def test_error_handle_args_rejects_bad_combinations(overrides, message):
+    """Bad argument combinations are rejected before any login/network."""
+    with pytest.raises(ValueError, match=message):
+        u.error_handle_args(_args(**overrides))
 
 
 @pytest.mark.parametrize(
-    "kingdom",
+    "overrides",
     [
-        "f",
-        "a",
-        "b",
-        "p",
-        "r",
-        "fungi",
-        "animals",
-        "bacteria",
-        "plants",
-        "archaea",
-        "FUNGI",
+        pytest.param(dict(update=True), id="update"),
+        pytest.param(dict(init="/tmp/x"), id="init"),
+        pytest.param(dict(taxonomy=True), id="taxonomy"),
+        pytest.param(dict(add="/tmp/a.mtdb"), id="add"),
+        pytest.param(dict(init="/tmp/x", reference=str(UST_MTDB)), id="init-reference"),
+        pytest.param(dict(init="/tmp/x", predb="/tmp/p.tsv"), id="init-predb"),
+        pytest.param(dict(init="/tmp/x", lineage="Foo", rank="genus"), id="init-lineage"),
+        pytest.param(dict(init="/tmp/x", nonpublished=True, mycocosm=True), id="init-persistent"),
     ],
 )
-def test_control_flow_accepts_valid_kingdoms(kingdom):
-    """Valid --kingdom values (abbreviations, full names, any case) pass the
-    kingdom gate; with no mode set they fall through to the mode guard (15),
-    proving they were NOT rejected as invalid (431)."""
-    code = _run_control_flow(kingdom=kingdom)
-    assert code != 431
-    assert code == 15
+def test_error_handle_args_accepts_valid_combinations(overrides):
+    assert u.error_handle_args(_args(**overrides)) is None
+
+
+@pytest.mark.parametrize(
+    "kingdom,expected",
+    [
+        ("f", "fungi"),
+        ("a", "animals"),
+        ("b", "bacteria"),
+        ("p", "plants"),
+        ("r", "archaea"),
+        ("fungi", "fungi"),
+        ("animals", "animals"),
+        ("bacteria", "bacteria"),
+        ("plants", "plants"),
+        ("archaea", "archaea"),
+        ("FUNGI", "fungi"),
+        ("F", "fungi"),
+    ],
+)
+def test_determine_kingdom_accepts_valid_kingdoms(kingdom, expected):
+    """Abbreviations and full names, any case, resolve to the full name."""
+    assert u.determine_kingdom(kingdom) == expected
 
 
 @pytest.mark.parametrize("kingdom", ["xyz", "fungee", "protist", ""])
-def test_control_flow_rejects_invalid_kingdoms(kingdom):
-    assert _run_control_flow(update=True, kingdom=kingdom) == 431
+def test_determine_kingdom_rejects_invalid_kingdoms(kingdom):
+    with pytest.raises(KeyError, match="invalid --kingdom"):
+        u.determine_kingdom(kingdom)
+
+
+def test_parse_lineages_without_lineage_is_unconstrained():
+    assert u.parse_lineages(None, None) == {}
+
+
+def test_parse_lineages_length_mismatch():
+    with pytest.raises(ValueError, match="same length"):
+        u.parse_lineages("A,B", "genus")
+
+
+def test_parse_lineages_invalid_rank():
+    with pytest.raises(KeyError, match="accepted ranks"):
+        u.parse_lineages("Foo", "badrank")
 
 
 # --------------------------------------------------------------------------- #
@@ -233,43 +263,14 @@ def test_cli_type_checked_options_reject_bad_values(bad):
 # --------------------------------------------------------------------------- #
 # --lineage/-l and --rank/-rk  (worked through `-l Galerina -rk genus`)
 # --------------------------------------------------------------------------- #
-class _StopBeforeNetwork(Exception):
-    """Raised by the ``init_db`` spy to end ``control_flow`` before login."""
-
-
-def _capture_rank2lineages(monkeypatch, tmp_path, lineage, rank):
-    """Return the ``rank2lineages`` dict ``control_flow`` builds from -l/-rk.
-
-    ``init_db`` is the first thing the parsed constraints are handed to, and
-    every step before it is offline (the ``MYCODB``-less config branch,
-    ``primary_db() -> None``, and ``login_check`` skipped via ``ncbi_api``), so
-    spying there captures the normalized constraints without any network.
-    """
-    captured = {}
-
-    def _spy(*args, **kwargs):
-        captured["rank2lineages"] = kwargs["rank2lineages"]
-        raise _StopBeforeNetwork
-
-    # control_flow exports MYCODB on its way to init_db, which would send a
-    # second call down the "MTDB linked. Unlink via `mtdb -u`" branch (175)
-    monkeypatch.delenv("MYCODB", raising=False)
-    monkeypatch.setattr(u, "init_db", _spy)
-    kwargs = dict(_CF_DEFAULTS)
-    kwargs.update(init=str(tmp_path), lineage=lineage, rank=rank)
-    with pytest.raises(_StopBeforeNetwork):
-        u.control_flow(**kwargs)
-    return captured["rank2lineages"]
-
-
 def test_lineage_rank_short_flags_are_accepted_by_the_parser():
-    """`-l Galerina -rk genus` parses; the run only stops later, on a missing
-    `datasets` (44) or the --lineage-requires---init guard (17), never on an
-    argparse usage error (2)."""
+    """`-l Galerina -rk genus` parses; the run only stops later, at the
+    --lineage-requires---init guard (or a missing `datasets`), not at argparse.
+    Both are status 2, so the message tells them apart."""
     res = _cli("-l", "Galerina", "-rk", "genus")
-    assert res.returncode != 2
     assert "unrecognized arguments" not in res.stderr
     assert "expected one argument" not in res.stderr
+    assert "usage:" not in res.stderr
 
 
 def test_lineage_rank_flags_are_advertised():
@@ -279,10 +280,10 @@ def test_lineage_rank_flags_are_advertised():
     assert "-rk RANK" in help_text and "--rank" in help_text
 
 
-def test_galerina_genus_normalizes_to_rank2lineages(monkeypatch, tmp_path):
+def test_galerina_genus_normalizes_to_rank2lineages():
     """`-l Galerina -rk genus` becomes {'genus': ['galerina']} -- keyed by rank,
     lowercased, and carried into the MTDB config as `lineage_constraints`."""
-    rank2lineages = _capture_rank2lineages(monkeypatch, tmp_path, "Galerina", "genus")
+    rank2lineages = u.parse_lineages("Galerina", "genus")
     assert rank2lineages == {"genus": ["galerina"]}
     cfg = u.gen_config(rank2lineages=rank2lineages)
     assert cfg["lineage_constraints"] == {"genus": ["galerina"]}
@@ -290,50 +291,54 @@ def test_galerina_genus_normalizes_to_rank2lineages(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("lineage", ["Galerina", "galerina", "GALERINA"])
 @pytest.mark.parametrize("rank", ["genus", "Genus", "GENUS"])
-def test_galerina_genus_is_case_insensitive(monkeypatch, tmp_path, lineage, rank):
-    assert _capture_rank2lineages(monkeypatch, tmp_path, lineage, rank) == {
+def test_galerina_genus_is_case_insensitive(lineage, rank):
+    assert u.parse_lineages(lineage, rank) == {
         "genus": ["galerina"]
     }
 
 
-def test_lineage_and_rank_correspond_positionally(monkeypatch, tmp_path):
+def test_lineage_and_rank_correspond_positionally():
     """-l and -rk are positionally paired, and same-rank constraints collapse
     into one sorted list."""
-    assert _capture_rank2lineages(
-        monkeypatch, tmp_path, "Galerina,Agaricales", "genus,order"
-    ) == {"genus": ["galerina"], "order": ["agaricales"]}
-    assert _capture_rank2lineages(
-        monkeypatch, tmp_path, "Galerina,Amanita", "genus,genus"
-    ) == {"genus": ["amanita", "galerina"]}
+    assert u.parse_lineages("Galerina,Agaricales", "genus,order") == {
+        "genus": ["galerina"],
+        "order": ["agaricales"],
+    }
+    assert u.parse_lineages("Galerina,Amanita", "genus,genus") == {
+        "genus": ["amanita", "galerina"]
+    }
 
 
 @pytest.mark.parametrize(
-    "overrides,expected",
+    "overrides,message",
     [
         pytest.param(
-            dict(init="/tmp/x", lineage="Galerina"), 16, id="galerina-no-rank"
+            dict(init="/tmp/x", lineage="Galerina"),
+            "--lineage requires --rank",
+            id="galerina-no-rank",
         ),
         pytest.param(
             dict(update=True, lineage="Galerina", rank="genus"),
-            17,
+            "--lineage requires --init",
             id="galerina-no-init",
-        ),
-        pytest.param(
-            dict(init="/tmp/x", lineage="Galerina", rank="phylum,genus"),
-            18,
-            id="galerina-rank-length-mismatch",
-        ),
-        pytest.param(
-            dict(init="/tmp/x", lineage="Galerina", rank="species"),
-            22,
-            id="galerina-unpermitted-rank",
         ),
     ],
 )
-def test_galerina_argument_validation(overrides, expected):
-    """`species` is not a permitted rank, and -l/-rk must be equal-length and
-    accompanied by --init."""
-    assert _run_control_flow(**overrides) == expected
+def test_galerina_argument_validation(overrides, message):
+    """-l/-rk must be accompanied by each other and by --init."""
+    with pytest.raises(ValueError, match=message):
+        u.error_handle_args(_args(**overrides))
+
+
+def test_galerina_rank_length_mismatch():
+    with pytest.raises(ValueError, match="same length"):
+        u.parse_lineages("Galerina", "phylum,genus")
+
+
+def test_galerina_unpermitted_rank():
+    """`species` is not a permitted rank."""
+    with pytest.raises(KeyError, match="accepted ranks"):
+        u.parse_lineages("Galerina", "species")
 
 
 def _df_with_galerina():
@@ -349,11 +354,11 @@ def _df_with_galerina():
     return pd.concat([df, pd.DataFrame(rows)], ignore_index=True)
 
 
-def test_galerina_genus_constraint_filters_a_database(monkeypatch, tmp_path):
+def test_galerina_genus_constraint_filters_a_database():
     """End to end for `-l Galerina -rk genus`: the lowercased constraint
-    control_flow produces is re-capitalized by extract_constraint_lineages and
+    parse_lineages produces is re-capitalized by extract_constraint_lineages and
     selects exactly the Galerina rows, without an Entrez query."""
-    rank2lineages = _capture_rank2lineages(monkeypatch, tmp_path, "Galerina", "genus")
+    rank2lineages = u.parse_lineages("Galerina", "genus")
     df = _df_with_galerina()
 
     tax_dicts, filtered = u.extract_constraint_lineages(
@@ -365,9 +370,9 @@ def test_galerina_genus_constraint_filters_a_database(monkeypatch, tmp_path):
     assert tax_dicts == {}  # genus-only -> returned before gather_taxonomy
 
 
-def test_absent_genus_constraint_yields_an_empty_database(monkeypatch, tmp_path):
+def test_absent_genus_constraint_yields_an_empty_database():
     """A genus with no representatives filters to nothing rather than erroring."""
-    rank2lineages = _capture_rank2lineages(monkeypatch, tmp_path, "Galerina", "genus")
+    rank2lineages = u.parse_lineages("Galerina", "genus")
     _, filtered = u.extract_constraint_lineages(
         db2df(str(UST_MTDB)), None, "fungi", rank2lineages, {}, "/tmp/unused.tsv"
     )
@@ -381,18 +386,14 @@ def test_gen_config_shape_and_values():
     cfg = u.gen_config(
         branch="fungi",
         forbidden="$MYCODB/log/forbidden.tsv",
-        repo="git@example:repo",
-        rogue=True,
         nonpublished="yes",
         jgi=True,
         rank2lineages={"genus": ["ceraceosorus"]},
     )
     assert cfg == {
         "forbidden": "$MYCODB/log/forbidden.tsv",
-        "repository": "git@example:repo",
         "branch": "fungi",
         "nonpublished": "yes",
-        "rogue": True,
         "jgi": True,
         "lineage_constraints": {"genus": ["ceraceosorus"]},
     }
@@ -495,3 +496,306 @@ def test_parse_dups(tmp_ledger_dir):
     p_path = Path(p)
     p_path.write_text("# header comment\ndupcode\tA\tB\tC\n")
     assert u.parse_dups(p) == {"dupcode": ["A", "B", "C"]}
+
+
+# --------------------------------------------------------------------------- #
+# main()/init_db orchestration
+# --------------------------------------------------------------------------- #
+# Each test drives one `mtdb update` mode through main() with every network
+# stage (login, `datasets`, the update/curation workers) stubbed, so only the
+# orchestration glue runs. These pin the regressions from splitting the old
+# `control_flow()` into main() + helpers (undefined names, the mycotoolsdb/
+# path mix-ups, the lost exit status).
+class _Reached(Exception):
+    """Raised by a stub to prove main() got as far as calling it."""
+
+
+def _make_linked_db(root, branch="fungi"):
+    """Lay out an initialized, empty MTDB at ``root`` (``<dir>/mycotoolsdb/``)
+    and return the env a linked database exports."""
+    for sub in ("config", "mtdb", "log", "data/fna", "data/faa", "data/gff3"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    (root / "config" / "mtdb.json").write_text(
+        json.dumps(u.gen_config(branch=branch, forbidden="$MYCODB/log/forbidden.tsv"))
+    )
+    mtdb().to_sql(str(root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME))
+    return {
+        "MYCODB": f"{root}/mtdb/",
+        "MYCOFNA": f"{root}/data/fna/",
+        "MYCOFAA": f"{root}/data/faa/",
+        "MYCOGFF3": f"{root}/data/gff3/",
+    }
+
+
+@pytest.fixture
+def user_config_file():
+    """The ``~/.mycotools/config.json`` ``mtdb_initialize`` writes the link to.
+
+    Its path is bound when dbtools is imported (the session's throwaway HOME),
+    so restore it afterwards: a link left behind would be picked up by every
+    later test's subprocess."""
+    path = Path(dbtools.interface)
+    saved = path.read_bytes() if path.is_file() else None
+    yield path
+    if saved is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(saved)
+
+
+@pytest.fixture
+def offline_main(monkeypatch, tmp_path, restore_environ, user_config_file):
+    """Run ``u.main()`` with ``argv`` and the network/login boundary stubbed."""
+    monkeypatch.chdir(tmp_path)  # init_db's prep_output(cd=True) changes cwd
+    # main() reconfigures the root logger, which would detach pytest's caplog
+    monkeypatch.setattr(u, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(u, "find_execs", lambda *a, **k: None)
+    monkeypatch.setattr(u, "gather_login", lambda *a, **k: ("dummy_ncbi_api", None))
+
+    def _run(*argv):
+        monkeypatch.setattr(sys, "argv", ["mtdb update", *argv])
+        return u.main()
+
+    return _run
+
+
+def test_cli_exits_with_mains_return_code(monkeypatch):
+    monkeypatch.setattr(u, "main", lambda: 3)
+    with pytest.raises(SystemExit) as exc:
+        u.cli()
+    assert exc.value.code == 3
+
+
+def test_update_loads_the_linked_config(offline_main, monkeypatch, tmp_path):
+    """`mtdb update -u` on a linked MTDB reaches rogue_update with its config."""
+    os.environ.update(_make_linked_db(tmp_path / "mycotoolsdb", branch="plants"))
+    seen = {}
+
+    def _rogue_update(db, update_path, date, rerun, jgi_token, config, *a, **k):
+        seen["config"] = config
+        return None, None  # "No new data acquired"
+
+    monkeypatch.setattr(u, "rogue_update", _rogue_update)
+    assert offline_main("-u") == 0
+    assert seen["config"]["branch"] == "plants"
+
+
+def test_init_into_an_existing_directory_links_it(
+    offline_main, monkeypatch, tmp_path, user_config_file
+):
+    """The documented `mtdb update --init <DIR>` with an existing <DIR>."""
+    monkeypatch.setattr(u, "rogue_update", lambda *a, **k: (None, None))
+    assert offline_main("-i", str(tmp_path)) == 0
+    user_config = json.loads(user_config_file.read_text())
+    assert user_config["active"] == f"{tmp_path}/mycotoolsdb/"
+
+
+def test_init_into_a_new_directory_links_it(
+    offline_main, monkeypatch, tmp_path, user_config_file
+):
+    """A not-yet-existing <DIR> is used as the MTDB root directly."""
+    monkeypatch.setattr(u, "rogue_update", lambda *a, **k: (None, None))
+    assert offline_main("-i", str(tmp_path / "new")) == 0
+    user_config = json.loads(user_config_file.read_text())
+    assert user_config["active"] == f"{tmp_path}/new/"
+    assert (tmp_path / "new" / "mtdb" / mtdb_sql.PRIMARY_DB_NAME).is_file()
+
+
+def test_init_with_reference_reaches_ref_update(offline_main, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        u, "ref_update", lambda ref_db, *a, **k: (_ for _ in ()).throw(_Reached(ref_db))
+    )
+    with pytest.raises(_Reached) as hit:
+        offline_main("-i", str(tmp_path / "new"), "-r", str(UST_MTDB))
+    assert len(hit.value.args[0]["ome"]) == 42
+
+
+def test_init_with_predb_reaches_predb2mtdb(offline_main, monkeypatch, tmp_path):
+    predb = tmp_path / "predb.tsv"
+    predb.write_text("")
+    monkeypatch.setattr(u, "read_predb", lambda path: {})
+
+    def _predb2mtdb(predb, refdb, wrk_dir, *a, cpus=1, **k):
+        raise _Reached(wrk_dir, cpus)
+
+    monkeypatch.setattr(u, "predb2mtdb", _predb2mtdb)
+    with pytest.raises(_Reached) as hit:
+        offline_main("-i", str(tmp_path / "new"), "-p", str(predb), "--cpu", "3")
+    wrk_dir, cpus = hit.value.args
+    assert wrk_dir.startswith(f"{tmp_path}/new/log/") and cpus == 3
+
+
+def test_init_db_resumes_the_linked_database(monkeypatch, tmp_path, restore_environ):
+    """Resuming an interrupted `--init` (which links the MTDB before the
+    download finishes) must reuse the on-disk config, not refuse the run."""
+    monkeypatch.chdir(tmp_path)
+    os.environ.update(_make_linked_db(tmp_path / "mycotoolsdb", branch="animals"))
+    root = u.resolve_init_root(str(tmp_path))
+    assert root == f"{tmp_path}/mycotoolsdb/"
+    # "fungi" is the CLI default; the persisted "animals" must win on resume
+    _, update_path, config = u.init_db(root, "20260101", "fungi", False, False, {})
+    assert config["branch"] == "animals"
+    assert update_path == f"{tmp_path}/mycotoolsdb/log/20260101/"
+
+
+def test_init_db_ignores_a_stale_link(monkeypatch, tmp_path, restore_environ):
+    """A link left pointing at a deleted MTDB must not block initializing a new
+    one -- previously `$MYCODB/..` never collapsed for a missing directory, so
+    the in-place comparison could not match and every `--init` exited 175."""
+    monkeypatch.chdir(tmp_path)
+    os.environ["MYCODB"] = f"{tmp_path}/gone/mycotoolsdb/mtdb/"
+    root = u.resolve_init_root(str(tmp_path / "new"))
+    _, update_path, _ = u.init_db(root, "20260101", "fungi", False, False, {})
+    assert update_path == f"{tmp_path}/new/log/20260101/"
+
+
+def test_init_db_refuses_a_different_linked_database(
+    monkeypatch, tmp_path, restore_environ, caplog
+):
+    """An existing linked MTDB still blocks initializing elsewhere, and the
+    error names it."""
+    monkeypatch.chdir(tmp_path)
+    linked = tmp_path / "linked" / "mycotoolsdb"
+    os.environ.update(_make_linked_db(linked))
+    root = u.resolve_init_root(str(tmp_path / "new"))
+    with pytest.raises(SystemExit) as exc:
+        u.init_db(root, "20260101", "fungi", False, False, {})
+    assert exc.value.code == 175
+    assert str(linked) in caplog.text
+    assert not (tmp_path / "new").exists()
+
+
+def test_add_stamps_the_acquisition_date(monkeypatch, tmp_path, restore_environ):
+    os.environ.update(_make_linked_db(tmp_path / "mycotoolsdb"))
+    add = db2df(str(UST_MTDB)).head(2)
+    for col, ext in (("fna", "fna"), ("faa", "faa"), ("gff3", "gff3")):
+        paths = []
+        for ome in add["ome"]:
+            path = tmp_path / f"{ome}.{ext}"
+            path.write_text("")
+            paths.append(str(path))
+        add[col] = paths
+    add_mtdb = mtdb.pd2mtdb(add)
+
+    def _gather_taxonomy(db, *a, **k):
+        raise _Reached(db)
+
+    monkeypatch.setattr(u, "gather_taxonomy", _gather_taxonomy)
+    with pytest.raises(_Reached) as hit:
+        u.add2mtdb(add_mtdb, "20260101", "dummy_ncbi_api", "fungi", "kingdom")
+    assert list(hit.value.args[0]["acquisition_date"]) == ["20260101", "20260101"]
+
+
+def test_main_rejects_bad_arguments_before_anything_runs(offline_main, monkeypatch):
+    """Invalid combinations return the single usage status (argparse's 2)
+    before the `datasets` check, the banner, or any login."""
+
+    def _boom(*a, **k):
+        raise AssertionError("ran past argument validation")
+
+    monkeypatch.setattr(u, "find_execs", _boom)
+    monkeypatch.setattr(u, "gather_login", _boom)
+    assert u.USAGE_ERROR == 2
+    assert offline_main("-l", "Galerina", "-rk", "genus") == u.USAGE_ERROR  # no --init
+    assert offline_main("-u", "-k", "xyz") == u.USAGE_ERROR  # bad --kingdom
+    assert offline_main("-i", "/tmp/x", "-l", "A,B", "-rk", "genus") == u.USAGE_ERROR
+
+
+def test_main_does_not_mask_a_crash_as_success(offline_main, monkeypatch, tmp_path):
+    """outro() runs in a `finally`; it must not sys.exit(0) over an error."""
+    os.environ.update(_make_linked_db(tmp_path / "mycotoolsdb"))
+
+    def _crash(*a, **k):
+        raise RuntimeError("worker failed")
+
+    monkeypatch.setattr(u, "rogue_update", _crash)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        offline_main("-u")
+
+
+@pytest.mark.parametrize("jgi", [True, False])
+def test_update_requests_mycocosm_login_per_the_config(
+    offline_main, monkeypatch, tmp_path, jgi
+):
+    """--mycocosm is barred after --init, so an update takes the MycoCosm
+    opt-in from the persisted config."""
+    root = tmp_path / "mycotoolsdb"
+    os.environ.update(_make_linked_db(root))
+    config = json.loads((root / "config" / "mtdb.json").read_text())
+    config["jgi"] = jgi
+    (root / "config" / "mtdb.json").write_text(json.dumps(config))
+    asked = []
+
+    def _gather_login(want_jgi, jgi_token=None):
+        asked.append(want_jgi)
+        return "dummy_ncbi_api", None
+
+    monkeypatch.setattr(u, "gather_login", _gather_login)
+    monkeypatch.setattr(u, "rogue_update", lambda *a, **k: (None, None))
+    assert offline_main("-u") == 0
+    assert asked == [jgi]
+
+
+def test_update_without_a_linked_database_says_so(offline_main):
+    with pytest.raises(FileNotFoundError, match="MTDB not linked"):
+        offline_main("-u")
+
+
+def test_resolve_init_root(tmp_path):
+    """An existing dir gets mycotoolsdb/; a new path is the root; an existing
+    MTDB root is reused, so resuming lands where the first attempt did."""
+    assert u.resolve_init_root(str(tmp_path)) == f"{tmp_path}/mycotoolsdb/"
+    assert u.resolve_init_root(str(tmp_path / "new")) == f"{tmp_path}/new/"
+    _make_linked_db(tmp_path / "new")
+    assert u.resolve_init_root(str(tmp_path / "new")) == f"{tmp_path}/new/"
+
+
+def test_init_resumes_in_an_originally_new_directory(
+    offline_main, monkeypatch, tmp_path, user_config_file
+):
+    """`-i <DIR>` twice, where <DIR> did not exist the first time: the second
+    run reuses <DIR> rather than nesting a fresh <DIR>/mycotoolsdb/."""
+    monkeypatch.setattr(u, "rogue_update", lambda *a, **k: (None, None))
+    assert offline_main("-i", str(tmp_path / "new"), "-k", "plants") == 0
+    seen = {}
+
+    def _rogue_update(db, update_path, date, rerun, jgi_token, config, *a, **k):
+        seen["config"] = config
+        return None, None
+
+    monkeypatch.setattr(u, "rogue_update", _rogue_update)
+    # the first run linked it, exactly as an interrupted initialization would
+    assert offline_main("-i", str(tmp_path / "new")) == 0
+    assert not (tmp_path / "new" / "mycotoolsdb").exists()
+    assert seen["config"]["branch"] == "plants"  # persisted, not the default
+
+
+# --------------------------------------------------------------------------- #
+# MycoCosm / NCBI overlap
+# --------------------------------------------------------------------------- #
+def test_prep_jgi_cols_tolerates_missing_publications():
+    """MycoCosm leaves `publication(s)` blank for unpublished genomes. Under
+    pandas>=3 `astype(str)` keeps those as NaN, which crashed on `.replace`."""
+    df = pd.DataFrame(
+        {
+            "name": ["Aspergillus niger ATCC1015 v4.0", "Amanita sp."],
+            "portal": ["Aspni7", "Amasp1"],
+            "publication(s)": ['"""Pub"""', float("nan")],
+        }
+    )
+    out = u.prep_jgi_cols(df, "name").set_index("portal")
+    assert out.at["Amasp1", "publication(s)"] == ""
+    assert out.at["Aspni7", "publication(s)"] == "Pub"
+    assert out.at["Aspni7", "genus"] == "Aspergillus"
+    assert out.at["Aspni7", "strain"] == "ATCC1015"
+    assert out.at["Aspni7", "version"] == 4.0
+
+
+def test_exec_rm_overlap_returns_remaining_then_overlap():
+    """Callers unpack (ncbi_df, overlap); the swapped order kept the
+    JGI-redundant NCBI genomes and discarded the NCBI-unique ones."""
+    ncbi = pd.DataFrame({"assembly_acc": ["GCA_1.1", "GCA_2.1", "GCA_3.1"]})
+    ncbi = ncbi.set_index("assembly_acc", drop=False)
+    remaining, overlap = u.exec_rm_overlap(ncbi, ["GCA_2.1", "GCA_absent.1"])
+    assert list(remaining["assembly_acc"]) == ["GCA_1.1", "GCA_3.1"]
+    assert list(overlap["assembly_acc"]) == ["GCA_2.1"]
