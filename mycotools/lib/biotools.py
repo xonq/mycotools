@@ -3,10 +3,9 @@
 # NEED to convert gff list to appropriate types
 
 import re
-import sys
+import gzip
 from collections import defaultdict
 from itertools import chain
-from mycotools.lib.kontools import eprint
 
 aa_weights = {
     "A": 89.1,
@@ -31,74 +30,6 @@ aa_weights = {
     "V": 117.1,
 }
 aa_weights["X"] = sum(aa_weights.values()) / len(aa_weights)
-
-# codon translation table
-translation_table = {
-    "GCT": "A",
-    "GCC": "A",
-    "GCA": "A",
-    "GCG": "A",
-    "CGT": "R",
-    "CGC": "R",
-    "CGA": "R",
-    "CGG": "R",
-    "AGA": "R",
-    "AGG": "R",
-    "AAT": "N",
-    "AAC": "N",
-    "GAT": "D",
-    "GAC": "D",
-    "TGT": "C",
-    "TGC": "C",
-    "CAA": "Q",
-    "CAG": "Q",
-    "GAA": "E",
-    "GAG": "E",
-    "GGT": "G",
-    "GGC": "G",
-    "GGA": "G",
-    "GGG": "G",
-    "CAT": "H",
-    "CAC": "H",
-    "ATT": "I",
-    "ATC": "I",
-    "ATA": "I",
-    "TTA": "L",
-    "TTG": "L",
-    "CTT": "L",
-    "CTC": "L",
-    "CTA": "L",
-    "CTG": "L",
-    "AAA": "K",
-    "AAG": "K",
-    "ATG": "M",
-    "TTT": "F",
-    "TTC": "F",
-    "CCT": "P",
-    "CCC": "P",
-    "CCA": "P",
-    "CCG": "P",
-    "TCT": "S",
-    "TCC": "S",
-    "TCA": "S",
-    "TCG": "S",
-    "AGT": "S",
-    "AGC": "S",
-    "ACT": "T",
-    "ACC": "T",
-    "ACA": "T",
-    "ACG": "T",
-    "TGG": "W",
-    "TAT": "Y",
-    "TAC": "Y",
-    "GTT": "V",
-    "GTC": "V",
-    "GTA": "V",
-    "GTG": "V",
-    "TAA": "*",
-    "TGA": "*",
-    "TAG": "*",
-}
 
 rev_comp_table = {
     "T": "A",
@@ -323,49 +254,6 @@ def fa2dict_accs(fasta_input, accs=set()):  # file_ = True):
                     fasta_dict[seq_name]["sequence"] += data
     return fasta_dict
 
-    # if file_:
-
-
-#     with open(fasta_input, 'r') as fasta:
-#            str_fasta = ''
-#           for line in fasta:
-#              data = line.rstrip()
-#             if data.startswith('>'):
-#                str_fasta += '\n' + data.rstrip() + '\n'
-#           elif data:
-#              str_fasta += data
-# concatenates the prep string with the prepped line from the fasta file
-# str_fasta = str_fasta.lstrip()
-#   else:
-#      str_fasta = fasta_input
-
-# extracts 0) seq ID and description and 1) sequence
-# extracted = re.findall( r'(^>[^\n]*)\n([^>]*)', str_fasta, re.M)
-
-# adds a new dictionary for each gene
-#    for val in extracted:
-#       step1 = val[0]
-#      step2 = re.search(r'^>([^ ]*)', step1)
-#     gene = step2[1]
-#    step3 = re.search(r' (.*)', step1)
-#   if step3:
-#      descrip = step3[1]
-# else:
-#    descrip = ''
-
-#        seq = val[1]
-#       if seq:
-#          if seq[-1] == '\n' or seq[-1] == '\r':
-#             seq = seq.rstrip()
-#    else:
-#       continue
-
-# prepares dictionaries for each gene with description, seq, rvcmpl_seq, and codons
-#        fasta_dict[gene] = {}
-#       if descrip != '\n':
-#          fasta_dict[gene]['description'] = descrip
-#     fasta_dict[gene]['sequence'] = seq
-
 
 # truncates sequences based on inputted lenght
 def dnatrunc(fasta_dict, trunc_length):
@@ -382,38 +270,6 @@ def dnatrunc(fasta_dict, trunc_length):
                 "reverse_complement"
             ][::-1]
     return fasta_dict
-
-
-# takes output dict from fasta2Dict and extracts codons from all 6 reading frames
-def dict2codon(fasta_dict):
-
-    fasta_dict[gene]["codons"] = {}
-
-    # outputs a dictionary of reading frames and the possible codons for each
-    for index in range(3):
-        fasta_dict[gene]["codons"]["reading_frame_" + str(index)] = []
-        codon = ""
-        for nt in fasta_dict[gene]["sequence"][index:]:
-            if len(codon) < 3:
-                codon = codon + nt
-            if len(codon) == 3:
-                fasta_dict[gene]["codons"]["reading_frame_" + str(index)].append(codon)
-                codon = ""
-
-    # let's extract codons from all reading frames for the reverse sequences too
-    for index in range(3):
-        fasta_dict[gene]["codons"]["reverse_reading_frame_" + str(index)] = []
-        codon = ""
-        for nt in fasta_dict[gene]["reverse_complement"][index:]:
-            if len(codon) < 3:
-                codon = codon + nt
-            if len(codon) == 3:
-                fasta_dict[gene]["codons"][
-                    "reverse_reading_frame_" + str(index)
-                ].append(codon)
-                codon = ""
-
-    return codondict
 
 
 def dict2fa(fasta_dict, description=True):
@@ -465,8 +321,6 @@ def gff2list(gff_info, path=True, error=True):
                     data.append(d.split("\t"))
                 elif d.startswith("##FASTA"):
                     break
-    #            data = [x.split('\t') for x in raw_gff.read().split('\n') \
-    #                   if x and not x.startswith('#')]
     else:
         for line in gff_info.split("\n"):
             if not line.startswith("#") and line:
@@ -474,9 +328,6 @@ def gff2list(gff_info, path=True, error=True):
                 data.append(d)
             elif line.startswith("##FASTA"):
                 break
-
-    #        data = [x.split('\t') for x in gff_info.split('\n') \
-    #               if x and not x.startswith('#')]
     try:
         for col_list in data:
             gff_list_dict.append(
@@ -520,7 +371,7 @@ def list2gff(gff_list, ver=3):
     return gff_str.rstrip()
 
 
-def gff3Comps(source=None):
+def gff3_comps(source=None):
 
     comps = {}
     comps["par"] = "(?:^|(?<=;))" + r'Parent=["\']?([^;\'"]+)'
@@ -545,7 +396,7 @@ def gff3Comps(source=None):
     return comps
 
 
-def gff2Comps():
+def gff2_comps():
 
     comps = {}
     comps["id"] = r'name "([^"]+)"'
@@ -559,7 +410,7 @@ def gff2Comps():
     return comps
 
 
-def gtfComps():
+def gtf_comps():
 
     comps = {}
     comps["id"] = r'gene_id "?([^"]+)"?'
@@ -570,7 +421,7 @@ def gtfComps():
     return comps
 
 
-def compileExon(gff):
+def compile_exon(gff):
 
     exon_dict = {}
 
