@@ -5,6 +5,7 @@ import re
 import sys
 import argparse
 from Bio.Seq import Seq
+from Bio.Data import CodonTable
 from mycotools.lib.dbtools import mtdb, primary_db
 from mycotools.lib.biotools import fa2dict, gff2list, gff3_comps, dict2fa
 from mycotools.lib.kontools import format_path, stdin2str, setup_logging
@@ -150,21 +151,107 @@ def grab_coords(cdss):
     return pos_dict, order_neg_dict(neg_dict)
 
 
-def translate_pos(contig_seq, postig_dict):
+#: translation parameters for a model whose GFF says nothing to the contrary:
+#: reading starts at the first coding base, standard code, start not asserted
+DEFAULT_TRANSLATION = {"phase": 0, "table": 1, "complete_start": False}
 
+_TRANSL_TABLE = re.compile(r"(?:^|;)transl_table=(\d+)")
+# NCBI-style annotation states partiality explicitly (`partial`, and
+# `start_range`/`end_range` on the partial end), so for it the absence of that
+# markup means a model is complete
+_PARTIAL_MARKUP = re.compile(r"(?:^|;)(?:start_range|end_range|partial)=|(?:^|;)gbkey=")
+
+
+def translate_cds(nt_seq, phase=0, table=1, complete_start=False):
+    """Translate a spliced CDS as the annotation specifies.
+
+    * `phase` (of the 5'-most CDS) bases are skipped before the first codon -
+      a 5'-partial model does not begin on a codon boundary.
+    * `table` is the NCBI genetic code (e.g. 12 for the CTG clade, 3/4 for
+      fungal mitochondria).
+    * A trailing partial codon (a 3'-partial model) is translated when its
+      known bases determine the amino acid regardless of the missing ones.
+    * `complete_start`: the model is known to begin at its start codon, so an
+      alternative start codon (e.g. CTG/TTG) is translated as M."""
+    nt_seq = nt_seq[phase:]
+    tail = len(nt_seq) % 3
+    body = nt_seq[: len(nt_seq) - tail]
+    prot = str(Seq(body).translate(table=table))
+    if tail:
+        last = str(Seq(nt_seq[-tail:] + "N" * (3 - tail)).translate(table=table))
+        if last != "X":
+            prot += last
+    if complete_start and len(body) >= 3:
+        start_codons = CodonTable.unambiguous_dna_by_id[table].start_codons
+        if body[:3].upper() in start_codons:
+            prot = "M" + prot[1:]
+    return prot
+
+
+def translation_info(gff_dicts, cdss, table=1):
+    """Return {alias: {phase, table, complete_start}} for each translated model.
+
+    The phase is that of the model's 5'-most CDS. The genetic code is the CDS
+    `transl_table` attribute when present, else `table`. A model's start is
+    only treated as complete when the annotation marks partial ends at all
+    (NCBI-style) and this model carries no partial marker on its 5' end;
+    sources without that markup cannot distinguish a 5'-partial model that
+    happens to begin in frame from a complete one."""
+    marked = any(_PARTIAL_MARKUP.search(e["attributes"]) for e in gff_dicts)
+    by_alias = {}
+    for entry in cdss:
+        alias = re.search(gff3_comps()["Alias"], entry["attributes"])[1]
+        by_alias.setdefault(alias, []).append(entry)
+
+    five_prime_partial = set()
+    if marked:
+        for entry in gff_dicts:
+            if entry["type"] not in {"mRNA", "CDS"}:
+                continue
+            alias = re.search(gff3_comps()["Alias"], entry["attributes"])
+            if alias is None or alias[1] not in by_alias:
+                continue
+            # start_range/end_range name the partial end in genomic order, so
+            # the 5' end is start_range on + and end_range on -
+            key = "end_range=" if entry["strand"].rstrip() == "-" else "start_range="
+            if key in entry["attributes"]:
+                five_prime_partial.add(alias[1])
+
+    info = {}
+    for alias, entries in by_alias.items():
+        if entries[0]["strand"].rstrip() == "-":
+            five = max(entries, key=lambda x: int(x["end"]))
+        else:
+            five = min(entries, key=lambda x: int(x["start"]))
+        phase = int(five["phase"]) if str(five["phase"]) in {"0", "1", "2"} else 0
+        code = _TRANSL_TABLE.search(five["attributes"])
+        info[alias] = {
+            "phase": phase,
+            "table": int(code[1]) if code else table,
+            "complete_start": marked
+            and phase == 0
+            and alias not in five_prime_partial,
+        }
+    return info
+
+
+def translate_pos(contig_seq, postig_dict, info=None):
+
+    info = info or {}
     genes_fa_dict = {}
     for gene in postig_dict:
         nt_seq = "".join([contig_seq[x[0] : x[1]] for x in postig_dict[gene]])
         genes_fa_dict[gene] = {
-            "sequence": str(Seq(nt_seq).translate()),
+            "sequence": translate_cds(nt_seq, **info.get(gene, DEFAULT_TRANSLATION)),
             "description": "",
         }
 
     return genes_fa_dict
 
 
-def translate_neg(rev_seq, negtig_dict):
+def translate_neg(rev_seq, negtig_dict, info=None):
 
+    info = info or {}
     genes_fa_dict = {}
     seqlen = len(rev_seq.rstrip())
     for gene in negtig_dict:
@@ -172,7 +259,7 @@ def translate_neg(rev_seq, negtig_dict):
             [rev_seq[seqlen - x[0] : seqlen - x[1] + 1] for x in negtig_dict[gene]]
         )
         genes_fa_dict[gene] = {
-            "sequence": str(Seq(nt_seq).translate()),
+            "sequence": translate_cds(nt_seq, **info.get(gene, DEFAULT_TRANSLATION)),
             "description": "",
         }
 
@@ -626,20 +713,26 @@ def ntmain(
     return genes_fa_dict
 
 
-def aamain(gff_dicts, assem_dict, spacer="\t"):
+def aamain(gff_dicts, assem_dict, spacer="\t", table=1):
+    """Translate the proteins of a MycotoolsDB GFF3. `table` is the genetic
+    code for CDSs that do not state their own `transl_table`."""
 
     cdss = grab_cds(gff_dicts, spacer)
     pos_dict, neg_dict = grab_coords(cdss)
+    info = translation_info(gff_dicts, cdss, table=table)
 
     genes_fa_dict = {}
     for contig in pos_dict:
         genes_fa_dict = {
-            **translate_pos(assem_dict[contig]["sequence"], pos_dict[contig]),
+            **translate_pos(assem_dict[contig]["sequence"], pos_dict[contig], info),
             **genes_fa_dict,
         }
     for contig in neg_dict:
         rev_comp = str(Seq(assem_dict[contig]["sequence"]).reverse_complement())
-        genes_fa_dict = {**translate_neg(rev_comp, neg_dict[contig]), **genes_fa_dict}
+        genes_fa_dict = {
+            **translate_neg(rev_comp, neg_dict[contig], info),
+            **genes_fa_dict,
+        }
 
     return genes_fa_dict
 
