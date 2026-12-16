@@ -164,7 +164,7 @@ def _resolve_ome(db_path, ome_prep):
         return ome, db[ome]
     for ref_ome, row in sorted(db.items()):
         if ref_ome.startswith(ome + "."):
-            return ome, row
+            return ref_ome, row
     return None, None
 
 
@@ -172,7 +172,9 @@ def lookup_omes(omes):
     """Print the database row, or a specific file path, for ome code(s)."""
     db_path = primary_db()
     for ome_prep in omes:
-        ext_srch = re.search(r"^\d+\.?\d*\.(.*$)", ome_prep[6:])
+        # an extension names a column (fna, gff3, ...), so it starts with a
+        # letter; a bare numeric suffix is an MTDB version (`fibpsy1.1`)
+        ext_srch = re.search(r"^\d+(?:\.\d+)?\.([A-Za-z]\w*)$", ome_prep[6:])
         extension = ext_srch[1] if ext_srch is not None else None
         ome, row = _resolve_ome(db_path, ome_prep)
         if row is None:

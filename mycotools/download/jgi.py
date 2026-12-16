@@ -7,7 +7,7 @@ through the JGI Data Portal API (https://files.jgi.doe.gov), which this module
 drives directly (no Globus). Every endpoint is authorized with
 ``Authorization: Bearer <session token>``, where the session token is supplied
 by the caller (``--token``, or the credential store written by
-``mtdb manage --store``) rather than obtained from a login exchange:
+``mtdb manage -s --jgi_token``) rather than obtained from a login exchange:
 
     1. list an organism's files via the ``mycocosm_file_list`` search endpoint;
     2. restore any archived (PURGED, on-tape) files via ``request_archived_files``;
@@ -36,7 +36,12 @@ import requests
 import pandas as pd
 from tqdm import tqdm
 from mycotools.lib.kontools import format_path, outro, intro, setup_logging
-from mycotools.lib.dbtools import clean_jgi_token, login_check
+from mycotools.lib.dbtools import (
+    clean_jgi_token,
+    get_login,
+    login_check,
+    read_accession_table,
+)
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -60,6 +65,17 @@ _TYPE_LABELS = {
     "transcript": (["transcripts_filtered"], {"fasta", "fa", "fna", "fsa", "nt"}),
     "est": (["ests", "est_clusters"], {"fasta", "fa", "fna", "fsa"}),
 }
+
+# File formats in preference order, for types MycoCosm ships in more than one.
+# Older portals carry the same filtered gene catalog both as GFF3 and as a
+# GTF-like GFF2, e.g.
+#   Crevar1_GeneCatalog_20151207.gff3.gz
+#   Crevar1_GeneCatalog_genes_20151207.gff.gz
+# A GFF2 must be converted (utils/gff2gff3) before curation, so a GFF3 is taken
+# whenever one exists - ahead of availability too, because a PURGED gff3 is
+# restored from tape like any other file, whereas falling back to the GFF2
+# routes the genome through the conversion path.
+_FORMAT_PREFERENCE = {"gff3": ("gff3", "gff")}
 
 # Mitochondrial files that MycoCosm misfiles under a nuclear label. Mito
 # assemblies are routinely tagged `assembly_unmasked` and shelved under "Genome
@@ -172,10 +188,12 @@ def select_file(files, ftype, masked=True):
     files are excluded outright, whatever their label, and a gff3 must in
     addition match an approved filename family (``_GFF_FAMILIES``). Of the
     remainder, preference goes in order to:
-      1. immediately-available (RESTORED) files over archived (PURGED) ones;
-      2. the type's own label preference (e.g. masked assembly before unmasked
+      1. the type's own format preference (``_FORMAT_PREFERENCE``; GFF3 before
+         GFF2 for gff3);
+      2. immediately-available (RESTORED) files over archived (PURGED) ones;
+      3. the type's own label preference (e.g. masked assembly before unmasked
          when ``masked`` is set);
-      3. the type's own filename preference (e.g. GeneCatalog before
+      4. the type's own filename preference (e.g. GeneCatalog before
          FilteredModels).
 
     Returns the chosen file dict, or None if the organism has no approved file;
@@ -205,6 +223,7 @@ def select_file(files, ftype, masked=True):
     else:
         return None
 
+    format_order = _FORMAT_PREFERENCE.get(ftype)
     candidates, rejected = [], []
     for f in files:
         label = _jat_label(f)
@@ -212,15 +231,17 @@ def select_file(files, ftype, masked=True):
             continue
         if _is_mito(f) or _is_alt_allele(f):
             continue
-        if _file_format(f) not in formats:
+        fmt = _file_format(f)
+        if fmt not in formats:
             continue
         name = f.get("file_name", "")
         rank = name_rank(name)
         if rank is None:
             rejected.append(name)
             continue
+        format_rank = format_order.index(fmt) if format_order else 0
         status_rank = 0 if _is_restored(f) else 1
-        candidates.append((status_rank, labels.index(label), rank, f))
+        candidates.append((format_rank, status_rank, labels.index(label), rank, f))
     if not candidates:
         if ftype == "gff3" and rejected:
             # the organism has filtered gene models under no name this module
@@ -231,8 +252,8 @@ def select_file(files, ftype, masked=True):
                 + ", ".join(sorted(rejected))
             )
         return None
-    candidates.sort(key=lambda t: t[:3])
-    return candidates[0][3]
+    candidates.sort(key=lambda t: t[:4])
+    return candidates[0][4]
 
 
 def parse_org_name(name):
@@ -278,7 +299,7 @@ def jgi_api_login(token, max_attempts=5, spacer="\t"):
     if not token:
         logger.error(
             f"{spacer}No JGI session token. Supply one via --token or store it "
-            "via `mtdb manage --store`"
+            "via `mtdb manage -s --jgi_token`"
         )
         sys.exit(100)
 
@@ -1066,7 +1087,7 @@ def cli():
     parser.add_argument(
         "--token",
         help="JGI Data Portal session token (with or without its `Bearer ` "
-        + "prefix); DEFAULT: the token stored via `mtdb manage --store`",
+        + "prefix); DEFAULT: the token stored via `mtdb manage -s --jgi_token`",
     )
     parser.add_argument("-o", "--output", default=str(Path.cwd()), help="Output dir")
     parser.add_argument(
@@ -1095,6 +1116,10 @@ def cli():
         jgi_token = clean_jgi_token(args.token)
     else:
         ncbi_api, jgi_token = login_check(ncbi=False)
+        # a credential store only holds a JGI token when one was explicitly
+        # stored (`mtdb manage -p/-s --jgi_token`); prompt rather than fail
+        if not jgi_token and sys.stdin.isatty():
+            jgi_token = get_login(ncbi=False, jgi=True)[1]
 
     args_dict = {
         "JGI Table": args.input,
@@ -1119,14 +1144,15 @@ def cli():
     )
     logger.info("")
 
+    ome_col = None
     if Path(args.input).is_file():
-        with open(args.input, "r") as raw:
-            for line in raw:
-                if "assembly_acc" in line.rstrip().split("\t"):
-                    df = pd.read_csv(args.input, sep="\t", index_col=None)
-                else:
-                    df = pd.read_csv(args.input, sep="\t", header=None)
-                break
+        # an MTDB (with or without --headers), a headed table, or a plain list
+        # of portals; only an MTDB's JGI genomes are downloaded
+        try:
+            df, ome_col, _ = read_accession_table(args.input, source="jgi")
+        except ValueError as error:
+            logger.error(str(error))
+            sys.exit(2)
     else:
         in_data = args.input.replace('"', "").replace("'", "").replace(",", " ").split()
         df = pd.DataFrame({"assembly_acc": in_data})
@@ -1146,6 +1172,7 @@ def cli():
         spacer="",
         restore_wait=args.tape_wait,
         defer_tape=args.skip_tape,
+        ome_col=ome_col,
     )
     jgi_df = jgi_df.rename(columns={"assembly_acc": "#assembly_acc"})
     jgi_df["source"] = "jgi"

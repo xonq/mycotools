@@ -46,6 +46,43 @@ PRIMARY_DB_NAME = "mtdb.db"
 #: first 16 bytes of any SQLite 3 file
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
+#: how a use-restricted (unpublished) genome's `published` field is stored
+UNPUBLISHED = "0"
+
+#: `published` values that mark a genome use-restricted, compared stripped and
+#: case-insensitively; anything else (a citation, a date, 1) is open access
+_UNPUBLISHED_VALUES = {"", "0", "none", "nan", "<na>", "nat", "false"}
+
+
+def is_published(value: Any) -> bool:
+    """Whether a `published` value marks a genome as open access.
+
+    `0` is the stored form of an unpublished genome; blank, None, NaN and False
+    - the shapes a missing value takes on its way through pandas, Python and
+    `str()` - are treated the same way."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, float) and value != value:  # NaN
+        return False
+    text = str(value).strip().lower()
+    if text in _UNPUBLISHED_VALUES:
+        return False
+    # numeric zero in any spelling (`0.0` from a float-typed pandas column)
+    try:
+        return float(text) != 0
+    except ValueError:
+        return True
+
+
+def normalize_published(value: Any) -> str:
+    """The stored form of a `published` value: the value itself when it marks
+    the genome open access (True becomes `1`), otherwise `0`."""
+    if not is_published(value):
+        return UNPUBLISHED
+    if value is True:
+        return "1"
+    return str(value)
+
 #: MTDB columns as they appear in a `.mtdb` row, in order. Mirrors
 #: ``mtdb.columns``; duplicated here so this module does not import dbtools
 #: (dbtools imports *it*).
@@ -100,7 +137,7 @@ CREATE TABLE IF NOT EXISTS genome (
     biosample        TEXT NOT NULL DEFAULT '',
     assembly_acc     TEXT NOT NULL DEFAULT '',
     acquisition_date TEXT NOT NULL DEFAULT '',
-    published        TEXT NOT NULL DEFAULT '',
+    published        TEXT NOT NULL DEFAULT '0',
     fna              TEXT NOT NULL DEFAULT '',
     faa              TEXT NOT NULL DEFAULT '',
     gff3             TEXT NOT NULL DEFAULT ''
@@ -227,6 +264,8 @@ def rows2columns(
         tax["species"] = (genus + " " + (row.get("species") or "")).strip()
         tax["strain"] = row.get("strain") or ""
         row["taxonomy"] = tax
+        # databases written before `0` was the stored form may hold blanks
+        row["published"] = normalize_published(row.get("published"))
         _resolve_paths(row, ome, env)
         for col in COLUMNS:
             df[col].append(row.get(col, ""))
@@ -343,6 +382,7 @@ def write_db(path: "str | Path", columns: Mapping[str, Sequence[Any]]) -> str:
                 continue
             row = {c: columns[c][i] if c in columns else "" for c in _GENOME_COLUMNS}
             row.update(_abbreviate_paths(row, ome))
+            row["published"] = normalize_published(row.get("published"))
             genome_rows.append(
                 tuple("" if row.get(c) is None else str(row.get(c, "")) for c in _GENOME_COLUMNS)
             )
@@ -376,6 +416,7 @@ def upsert_rows(path: "str | Path", rows: Iterable[Mapping[str, Any]]) -> None:
                 continue
             stored = {c: "" if row.get(c) is None else str(row.get(c, "")) for c in _GENOME_COLUMNS}
             stored.update(_abbreviate_paths(row, ome))
+            stored["published"] = normalize_published(row.get("published"))
             conn.execute(
                 f"INSERT OR REPLACE INTO genome ({', '.join(_GENOME_COLUMNS)}) "
                 f"VALUES ({', '.join('?' * len(_GENOME_COLUMNS))})",
@@ -383,8 +424,12 @@ def upsert_rows(path: "str | Path", rows: Iterable[Mapping[str, Any]]) -> None:
             )
             lineage = _strip_genome_ranks(row.get("taxonomy"))
             if lineage and row.get("genus"):
+                # a lineage with every rank blank must not wipe the genus's
+                # stored lineage (mirrors `split_taxonomy`); it only seeds one
+                # for a genus that has none yet
+                verb = "REPLACE" if _rank_count(lineage) else "IGNORE"
                 conn.execute(
-                    "INSERT OR REPLACE INTO taxonomy (genus, lineage) VALUES (?, ?)",
+                    f"INSERT OR {verb} INTO taxonomy (genus, lineage) VALUES (?, ?)",
                     (row["genus"], json.dumps(lineage)),
                 )
         conn.commit()

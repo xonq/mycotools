@@ -57,49 +57,56 @@ def main(
     aa_set=set(),
     seed=None,
 ):
-    """Python entry point for extract_mtdb"""
+    """Python entry point for extract_mtdb
+
+    Every selection given (lineages, omes, assembly accessions, source) is
+    intersected, so a flat file and a SQLite database -- which may already be
+    narrowed on load -- return the same genomes. `inverse` inverts that
+    selection; with no selection it inverts the published filter instead.
+    Random sampling (`x_number`) runs last, over the genomes that survive."""
 
     db = db.set_index("ome")
-    if x_number > 0:
-        db = db.extract_unique(x_number, rank=rank, seed=seed)
+    selected = bool(lineage_list or omes_set or aa_set or source)
 
+    new_db = db
     # extract each taxonomic entry based on the classification specified
     if lineage_list:
-        new_db = db.extract_tax(lineage_list)
-    # if an ome list is specified then open it, store each entry in a list and pull each ome
-    elif omes_set:
-        new_db = db.extract_ome(omes_set)
-    elif aa_set:
-        new_db = db.extract_ome(aa_set, "assembly_acc")
-    # if none of these are specified then create a `new_db` variable to work for later
-    else:
-        new_db = db
-
-    # if there is a source specified, extract it or the opposite
+        new_db = new_db.extract_tax(lineage_list)
+    if omes_set:
+        new_db = new_db.extract_ome(omes_set)
+    if aa_set:
+        new_db = new_db.extract_ome(aa_set, "assembly_acc")
+    # if there is a source specified, extract it
     if source:
         new_db = new_db.extract_source(source)
 
+    if inverse and selected:
+        new_omes = set(new_db.keys())
+        new_db = mtdb(
+            {ome: row for ome, row in db.items() if ome not in new_omes}, index="ome"
+        )
+
     # if you want publisheds, then just pull those out
-    if not nonpublished:
+    if inverse and not selected:
+        pub_omes = set(new_db.extract_pub().keys())
+        new_db = mtdb(
+            {ome: row for ome, row in new_db.items() if ome not in pub_omes},
+            index="ome",
+        )
+    elif not nonpublished:
         new_db = new_db.extract_pub()
 
-    if inverse:
-        new_omes = set(new_db.keys())
-        inv_db = mtdb().set_index()
-        for ome, row in db.items():
-            if ome not in new_omes:
-                inv_db[ome] = row
-        new_db = inv_db
+    # sample after filtering, so a sampled genome is never dropped afterward
+    if x_number > 0:
+        new_db = new_db.extract_unique(x_number, rank=rank, seed=seed)
 
     if by_rank:
-        lineages = set(v["taxonomy"][rank] for k, v in new_db.items())
         dbs = {}
-        for lineage in lineages:
-            if lineage:
-                dbs[lineage.lower()] = new_db.extract_tax([lineage]).reset_index()
-            else:
-                dbs["unclassified"] = new_db.extract_tax([""]).reset_index()
-        return dbs
+        for ome, row in new_db.items():
+            lineage = row["taxonomy"].get(rank) or ""
+            key = lineage.lower() if lineage else "unclassified"
+            dbs.setdefault(key, {})[ome] = row
+        return {k: mtdb(v, index="ome").reset_index() for k, v in dbs.items()}
     else:
         return new_db.reset_index()
 
@@ -185,6 +192,7 @@ def cli():
         sys.exit(11)
     elif args.rank and not args.allowed_rank and not args.by_rank:
         logger.error("--rank requires --allowed_rank or --by_rank")
+        sys.exit(13)
     elif args.rank:
         args.rank = args.rank.lower()
         if args.rank not in set(ranks):
@@ -193,7 +201,7 @@ def cli():
 
     args.lineage = args.lineage.replace('"', "").replace("'", "")
 
-    output = ""
+    output, out_dir = "", ""
     if args.output:
         # `-o` names the directory to write into; the file inside it is named
         # for the source database and the filters applied. The extension is
@@ -251,14 +259,16 @@ def cli():
         seed=args.seed,
     )
     if args.new_mtdb:
-        gen_full_mtdb(
-            new_db, format_path(output), format_path(os.environ["MYCODB"] + "/../")
-        )
+        # the hierarchy is built inside the `-o` directory (or the cwd); `output`
+        # names a .mtdb file, not a directory
+        gen_full_mtdb(new_db, out_dir, format_path(os.environ["MYCODB"] + "/../"))
     elif args.output or args.by_rank:
         if isinstance(new_db, mtdb):
             new_db.df2db(output, headers=bool(args.headers), paths=args.paths)
         else:
-            out_dir = mk_output(output or str(Path.cwd()), "extract_mtdb")
+            # `output` is already a file path; the per-lineage files go in a
+            # directory made under the `-o` directory (or the cwd)
+            out_dir = mk_output(out_dir or str(Path.cwd()) + "/", "extract_mtdb")
             prefix = db_stem(db_path)
             for lineage, db in new_db.items():
                 out_f = f"{out_dir}{prefix}.{lineage}.mtdb"

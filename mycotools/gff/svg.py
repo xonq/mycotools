@@ -14,6 +14,7 @@ from mycotools.lib.kontools import (
     get_colors,
     setup_logging,
 )
+import matplotlib.pyplot as plt
 from dna_features_viewer import GraphicFeature, GraphicRecord
 from mycotools.lib.biotools import gff2list, gff3_comps
 from pathlib import Path
@@ -52,8 +53,13 @@ def gff2svg(
     if not svg_path.endswith(".svg"):
         svg_path += ".svg"
 
+    # assign new products colors not already claimed by product_dict, cycling
+    # through the palette when it runs out
+    used = set(product_dict.values())
+    palette = [x for x in (colors or []) if x not in used] or list(colors or [])
+    count = 0
+
     seqs, lens = {}, {}
-    count = len(product_dict) - 1
     for i in gff:  # for each line in the gff_list
         if i["seqid"] not in seqs:  # add the contig
             seqs[i["seqid"]], lens[i["seqid"]] = [], []
@@ -69,15 +75,12 @@ def gff2svg(
                     product = null
                 elif not gen_new_colors:
                     product = null
-                elif product not in product_dict:
+                elif not palette:
+                    raise ValueError("no colors available for new products")
+                else:
                     logger.debug(product)
-                    try:  # try to use the next color
-                        product_dict[product] = colors[count]
-                        count += 1
-                    except IndexError:  # if out of colors, must restart
-                        count = 0
-                        product_dict[product] = colors[count]
-                        count += 1
+                    product_dict[product] = palette[count % len(palette)]
+                    count += 1
             else:
                 product = null
             # append the start, end, strand sense, color, and max name size
@@ -85,19 +88,27 @@ def gff2svg(
                 [
                     int(i["start"]),
                     int(i["end"]),
-                    int(i["strand"] + "1"),
+                    # GFF "." / "?" strands are unstranded -> no arrow
+                    {"+": 1, "-": -1}.get(i["strand"], 0),
                     product_dict[product],
-                    product[: max_size + 1],
+                    product[:max_size],
                 ]
             )
             # append the lengths independently to lens
             lens[i["seqid"]].append(int(i["start"]))
             lens[i["seqid"]].append(int(i["end"]))
 
-    for seq in seqs:
+    # one .svg per contig; only suffix the contig name when there are several
+    # so single-locus outputs keep their expected path
+    plot_seqs = [x for x in seqs if lens[x]]
+    for seq in plot_seqs:
+        if len(plot_seqs) > 1:
+            seq_path = (
+                svg_path[:-4] + "_" + re.sub(r"[^\w.-]", "_", seq) + ".svg"
+            )
+        else:
+            seq_path = svg_path
         # sort each contig length set, start becomes the smallest
-        if not lens[seq]:
-            continue
         lens[seq].sort()
         start, features = lens[seq][0], []
         for i in seqs[seq]:
@@ -118,9 +129,8 @@ def gff2svg(
             sequence_length=length, features=features, first_index=start
         )
         ax, _ = record.plot(figure_width=width, strand_in_label_threshold=7)
-        ax.figure.savefig(svg_path, bbox_inches="tight")
-
-    #    CLOSE(ax)
+        ax.figure.savefig(seq_path, bbox_inches="tight")
+        plt.close(ax.figure)
 
     return product_dict
 
@@ -140,21 +150,18 @@ def main(
 ):
 
     product_dict = {str(k.lower()): v for k, v in product_dict.items()}
-    if not wheel and not product_dict:
-        if not set(product_dict.keys()).difference({null}):
-            # if no keys or null is the only product key
-            products = compile_products(gff_list, prod_comp, types=types)
-        else:
-            products = list(product_dict.keys())
-        colors = get_colors(len(products))
-    elif wheel == 1:  # spoof function to get wheel
+    if wheel == 1:  # spoof function to get wheel
         colors = get_colors(1)
     elif wheel == 2:
         colors = get_colors(17)
     elif wheel == 3:
         colors = get_colors(28)
     else:
-        colors = None
+        # size the wheel by every product that will need a color, including
+        # those carried over from previous calls
+        products = set(compile_products(gff_list, prod_comp, types=types))
+        products |= set(product_dict.keys())
+        colors = get_colors(len(products))
 
     if shuffle:
         random.shuffle(colors)
@@ -178,18 +185,27 @@ def main(
     return product_dict
 
 
+def svg_out_path(gff, out_dir=None):
+    """Return the .svg path for a GFF, in `out_dir` or alongside the GFF"""
+    name = re.sub(r"\.gf[^\.]+$", ".svg", Path(gff).name)
+    parent = Path(format_path(out_dir)) if out_dir else Path(gff).parent
+    return str(parent / name)
+
+
 def cli():
 
     parser = argparse.ArgumentParser(description="Converts .gff3(s) to .svg")
-    parser.add_argument("-g", "--gff")
-    parser.add_argument("-i", "--input", help="New line delimited list of gffs")
+    in_group = parser.add_mutually_exclusive_group(required=True)
+    in_group.add_argument("-g", "--gff")
+    in_group.add_argument("-i", "--input", help="New line delimited list of gffs")
     parser.add_argument(
         "-w", "--width", type=int, default=10, help=".svg width; DEFAULT: 10"
     )
     parser.add_argument(
         "-r",
         "--regex",
-        help='Expression to gather annotation. DEFAULT: "product=([^;]*)"',
+        help="Expression to gather annotation (group 1 is the label). "
+        + "DEFAULT: the GFF3 product= attribute, quotes stripped",
     )
     parser.add_argument(
         "-t",
@@ -209,80 +225,42 @@ def cli():
         "--color",
         default=None,
         type=int,
+        choices=[1, 2, 3],
         help="Color wheel {1 smallest, 2, 3 largest}; DEFAULT: auto",
     )
     parser.add_argument(
         "-s", "--shuffle", help="Randomly shuffle color wheel", action="store_true"
     )
     parser.add_argument("-o", "--output", help="Optional output directory")
+    parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
-    setup_logging(verbose=getattr(args, "verbose", False))
+    setup_logging(verbose=args.verbose)
 
     if not args.regex:
         regex = gff3_comps()["product"]
     else:
-        regex = r""
-        if args.regex.startswith(("'", '"')):
-            args.regex = args.regex[1:]
-        if args.regex.endswith(("'", '"')):
-            args.regex = args.regex[:-1]
-        for char in args.regex:
-            regex += char
-
-    if args.color:
-        if args.color not in {1, 2, 3}:
-            raise ValueError("--color must be in {1, 2, 3}")
+        regex = args.regex
+        if regex.startswith(("'", '"')):
+            regex = regex[1:]
+        if regex.endswith(("'", '"')):
+            regex = regex[:-1]
 
     args.type = args.type.replace('"', "").replace("'", "")
     types = set(args.type.split())
 
     if args.input:
-        gffs = file2list(args.input)
-        for entry in gffs:
-            if entry.endswith("/"):
-                entry = re.sub(r"/+$", "", entry)
-        svg_path = str(Path(gffs[0]).parent) + re.sub(
-            r"\.gf[^\.]+$", ".svg", Path(gffs[0]).name
-        )
-        product_dict = main(
-            gff2list(gffs[0]),
-            svg_path,
-            prod_comp=regex,
-            types=types,
-            labels=not args.nolabel,
-            wheel=args.color,
-            shuffle=args.shuffle,
-        )
-        for gff in gffs[1:]:
-            svg_path = str(Path(gff).parent) + re.sub(
-                r"\.gf[^\.]+$", ".svg", Path(gff).name
-            )
-            product_dict = main(
-                gff2list(gff),
-                svg_path,
-                product_dict,
-                args.width,
-                prod_comp=regex,
-                types=types,
-                labels=not args.nolabel,
-                wheel=args.color,
-                shuffle=args.shuffle,
-            )
+        gffs = [x.strip() for x in file2list(args.input) if x.strip()]
     else:
-        if args.gff.endswith("/"):
-            args.gff = re.sub(r"/+$", "", args.gff)
-        if args.output:
-            svg_path = format_path(args.output) + re.sub(
-                r"\.gf[^\.]+$", ".svg", Path(args.gff).name
-            )
-        else:
-            svg_path = str(Path(args.gff).parent) + re.sub(
-                r"\.gf[^\.]+$", ".svg", Path(args.gff).name
-            )
-        main(
-            gff2list(args.gff),
-            svg_path,
-            width=args.width,
+        gffs = [args.gff]
+
+    # carry the product colors across inputs so they are consistent
+    product_dict = {}
+    for gff in gffs:
+        product_dict = main(
+            gff2list(gff),
+            svg_out_path(gff, args.output),
+            product_dict,
+            args.width,
             prod_comp=regex,
             types=types,
             labels=not args.nolabel,

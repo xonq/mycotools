@@ -201,8 +201,19 @@ def dict2xmfa(xmfa_dict, description=True):
     return xmfa_string.rstrip()
 
 
+def _join_chunks(fasta_dict, chunks):
+    """Set each sequence from its accumulated lines in one join. Appending each
+    line to the dict-held string instead copies the whole growing sequence per
+    line (CPython only resizes a string in place for a bare local name), which
+    is quadratic in scaffold length and dominated MTDB curation time on
+    chromosome-level assemblies."""
+    for seq_name, seq in chunks.items():
+        fasta_dict[seq_name]["sequence"] = "".join(seq)
+    return fasta_dict
+
+
 def fa2dict(fasta_input):  # file_ = True):
-    fasta_dict = {}
+    fasta_dict, chunks = {}, {}
     with open(fasta_input, "r") as raw:
         for line in raw:
             data = line.rstrip()
@@ -213,26 +224,28 @@ def fa2dict(fasta_input):  # file_ = True):
                     "sequence": "",
                     "description": " ".join(header[1:]),
                 }
+                chunks[seq_name] = []
             elif not data.startswith("#"):
-                fasta_dict[seq_name]["sequence"] += data
-    return fasta_dict
+                chunks[seq_name].append(data)
+    return _join_chunks(fasta_dict, chunks)
 
 
 def fa2dict_str(fasta_input):
-    fasta_dict = {}
+    fasta_dict, chunks = {}, {}
     for line in fasta_input.split("\n"):
         data = line.rstrip()
         if data.startswith(">"):
             header = data[1:].split(" ")
             seq_name = header[0]
             fasta_dict[seq_name] = {"sequence": "", "description": " ".join(header[1:])}
+            chunks[seq_name] = []
         elif not data.startswith("#"):
-            fasta_dict[seq_name]["sequence"] += data
-    return fasta_dict
+            chunks[seq_name].append(data)
+    return _join_chunks(fasta_dict, chunks)
 
 
 def fa2dict_accs(fasta_input, accs=set()):  # file_ = True):
-    fasta_dict = {}
+    fasta_dict, chunks = {}, {}
     with open(fasta_input, "r") as raw:
         for line in raw:
             data = line.rstrip()
@@ -244,6 +257,7 @@ def fa2dict_accs(fasta_input, accs=set()):  # file_ = True):
                         "sequence": "",
                         "description": " ".join(header[1:]),
                     }
+                    chunks[seq_name] = []
                     accs.remove(seq_name)
                 elif not accs:
                     break
@@ -251,8 +265,8 @@ def fa2dict_accs(fasta_input, accs=set()):  # file_ = True):
                     seq_name = False
             elif seq_name:
                 if not data.startswith("#"):
-                    fasta_dict[seq_name]["sequence"] += data
-    return fasta_dict
+                    chunks[seq_name].append(data)
+    return _join_chunks(fasta_dict, chunks)
 
 
 # truncates sequences based on inputted lenght

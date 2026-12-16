@@ -313,3 +313,48 @@ def test_restored_outranks_the_preferred_gff3_family():
     ]
     chosen = select_file(files, "gff3")
     assert chosen["file_name"] == "Xxx1_FilteredModels1.gff3.gz"
+
+
+# --------------------------------------------------------------------------- #
+# GFF3 over GFF2 - older portals ship the same catalog in both formats
+# --------------------------------------------------------------------------- #
+CREVAR1_GFF3 = "Crevar1_GeneCatalog_20151207.gff3.gz"
+CREVAR1_GFF2 = "Crevar1_GeneCatalog_genes_20151207.gff.gz"
+
+
+def test_gff3_preferred_over_gff2_sibling():
+    """Live Crevar1 listing: the GFF2 matches the higher-ranked GeneCatalog_genes
+    family, but the GFF3 must still win - the GFF2 has to be converted."""
+    files = [
+        _f(CREVAR1_GFF3, "genes_filtered", fmt="gff3"),
+        _f(CREVAR1_GFF2, "genes_filtered", fmt="gff"),
+    ]
+    for order in (files, files[::-1]):
+        assert select_file(order, "gff3")["file_name"] == CREVAR1_GFF3
+
+
+def test_purged_gff3_preferred_over_restored_gff2():
+    """Format outranks availability: a PURGED gff3 is restored from tape rather
+    than substituted with the GFF2."""
+    files = [
+        _f(CREVAR1_GFF3, "genes_filtered", fmt="gff3", status="PURGED"),
+        _f(CREVAR1_GFF2, "genes_filtered", fmt="gff", status="RESTORED"),
+    ]
+    for order in (files, files[::-1]):
+        assert select_file(order, "gff3")["file_name"] == CREVAR1_GFF3
+
+
+def test_gff2_used_when_no_gff3_exists():
+    files = [_f("Aspni7_GeneCatalog_genes_20131226.gff.gz", "genes_filtered", fmt="gff")]
+    assert select_file(files, "gff3")["file_name"] == files[0]["file_name"]
+
+
+def test_family_rank_still_orders_gff3s():
+    files = [
+        _f("Xxx1_FilteredModels1_2020-01-01.gff3.gz", "genes_filtered", fmt="gff3"),
+        _f("Xxx1_GeneCatalog_genes_20200101.gff3.gz", "genes_filtered", fmt="gff3"),
+        _f("Xxx1_GeneCatalog_genes_20200101.gff.gz", "genes_filtered", fmt="gff"),
+    ]
+    for order in (files, files[::-1]):
+        chosen = select_file(order, "gff3")
+        assert chosen["file_name"] == "Xxx1_GeneCatalog_genes_20200101.gff3.gz"

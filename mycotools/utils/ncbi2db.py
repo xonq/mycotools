@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import copy
+import pandas as pd
 from datetime import datetime
 from mycotools.download.ncbi import main as ncbi_dwnld
 
@@ -201,7 +202,16 @@ def main(
         ncbi_df["source"] = "ncbi"
         for assembly_acc_info in failed:
             if assembly_acc_info[0] in update_check:
-                ref_db = ref_db.append(old_rows[assembly_acc_info[0]])
+                # DataFrame.append was removed in pandas 2; ref_db is indexed by
+                # the "index" (ome) column the old row still carries
+                ref_db = pd.concat(
+                    [
+                        ref_db,
+                        pd.DataFrame([old_rows[assembly_acc_info[0]]]).set_index(
+                            "index"
+                        ),
+                    ]
+                )
                 del update_check[
                     assembly_acc_info[0]
                 ]  # remove it from potential updates
