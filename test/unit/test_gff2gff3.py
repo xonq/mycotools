@@ -124,3 +124,95 @@ def test_jgi_gff2_exons_carry_a_single_parent():
         assert entry["attributes"].count("Parent=") == (entry["type"] != "gene")
     for entry in exons + [e for e in gff3 if e["type"] == "CDS"]:
         assert re.search(r"Parent=([^;]+)", entry["attributes"])[1] in rna_ids
+
+
+# --------------------------------------------------------------------------- #
+# raw JGI GFF2 -> GFF3 -> proteins, with overlapping models
+# --------------------------------------------------------------------------- #
+from Bio.Seq import Seq
+
+from mycotools.lib.biotools import gff2list
+from mycotools.seq.gff import aamain
+
+
+def _place(length, plus=(), minus=()):
+    """A sequence of `length` C's with coding sequences written in at 1-based
+    starts: `plus`/`minus` = [(start, coding_sequence)], minus-strand ones
+    reverse complemented in place."""
+    seq = ["C"] * length
+    for start, coding in list(plus) + [
+        (s, str(Seq(c).reverse_complement())) for s, c in minus
+    ]:
+        seq[start - 1 : start - 1 + len(coding)] = coding
+    return "".join(seq)
+
+
+def _gff2_model(name, strand, exon, cds, transcript, protein):
+    """JGI GeneCatalog GFF2 lines for a one-exon model. `cds` includes the stop
+    codon, as JGI's does."""
+    lo, hi = cds
+    start, stop = ((lo, lo + 2), (hi - 2, hi)) if strand == "+" else ((hi - 2, hi), (lo, lo + 2))
+    row = lambda t, s, e, p, a: f"scaffold_1\tJGI\t{t}\t{s}\t{e}\t.\t{strand}\t{p}\t{a}"
+    return [
+        row("exon", *exon, ".", f'name "{name}"; transcriptId {transcript}'),
+        row("CDS", lo, hi, "0", f'name "{name}"; proteinId {protein}; exonNumber 1'),
+        row("start_codon", *start, "0", f'name "{name}"'),
+        row("stop_codon", *stop, "0", f'name "{name}"'),
+    ]
+
+
+# A (+) and B (-) share UTR sequence (350-400) but are separate genes. C and D
+# overlap on the same strand, so they are merged as alternate transcripts; the
+# kept gene is D's (test1_205 sorts first) although C starts further left
+OVERLAPPING_GFF2 = "\n".join(
+    _gff2_model("mA", "+", (100, 400), (150, 158), 101, 201)
+    + _gff2_model("mB", "-", (350, 700), (500, 508), 102, 202)
+    + _gff2_model("mC", "+", (1000, 1300), (1150, 1158), 106, 206)
+    + _gff2_model("mD", "+", (1100, 1500), (1200, 1211), 105, 205)
+) + "\n"
+OVERLAPPING_SEQ = _place(
+    1600,
+    plus=[(150, "ATGGCTTAA"), (1150, "ATGCCCTAA"), (1200, "ATGTGGTGGTAA")],
+    minus=[(500, "ATGAAATAA")],
+)
+
+
+def _attr(entry, key):
+    hit = re.search(rf"(?:^|;){key}=([^;]+)", entry["attributes"])
+    return hit[1] if hit else None
+
+
+def test_overlapping_jgi_gff2_models_curate_and_translate():
+    gff3, errors = gff2gff3.main(
+        gff2list(OVERLAPPING_GFF2, path=False), "test1", "Test1"
+    )
+    assert errors == {"ob": [], "nr": []}
+
+    genes = {_attr(e, "Alias"): e for e in gff3 if e["type"] == "gene"}
+    assert {a: (e["start"], e["end"], e["strand"]) for a, e in genes.items()} == {
+        "test1_201": (100, 400, "+"),
+        "test1_202": (350, 700, "-"),
+        "test1_205|test1_206": (1000, 1500, "+"),
+    }
+
+    gene_ids = {_attr(e, "ID"): e for e in genes.values()}
+    rnas = {_attr(e, "ID"): e for e in gff3 if e["type"] == "mRNA"}
+    assert len(rnas) == 4
+    for rna in rnas.values():
+        gene = gene_ids[_attr(rna, "Parent")]
+        assert _attr(rna, "Alias") in _attr(gene, "Alias").split("|")
+        assert rna["strand"] == gene["strand"]
+    for entry in gff3:
+        assert entry["attributes"].count("Parent=") == (entry["type"] != "gene")
+        if entry["type"] in {"exon", "CDS"}:
+            rna = rnas[_attr(entry, "Parent")]
+            assert _attr(rna, "Alias") == _attr(entry, "Alias")
+            assert entry["strand"] == rna["strand"]
+
+    prots = aamain(gff3, {"scaffold_1": {"sequence": OVERLAPPING_SEQ}})
+    assert {k: v["sequence"] for k, v in prots.items()} == {
+        "test1_201": "MA*",
+        "test1_202": "MK*",
+        "test1_205": "MWW*",
+        "test1_206": "MP*",
+    }
