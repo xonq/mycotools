@@ -38,7 +38,6 @@ CONFIG_LABELS = (
     ("lineage_constraints", "Lineage constraints"),
     ("rogue", "Standalone (rogue)"),
     ("repository", "Reference repository"),
-    ("forbidden", "Forbidden-ome ledger"),
 )
 
 # values `nonpublished` may take when enabled (config stores "yes"; the historic
@@ -59,7 +58,10 @@ def load_config():
     if not Path(path).is_file():
         logger.error("corrupted MycotoolsDB - no configuration found")
         sys.exit(21)
-    return path, read_json(path)
+    config = read_json(path)
+    # LEGACY: an unused pointer to a nonexistent ledger; dropped on next write
+    config.pop("forbidden", None)
+    return path, config
 
 
 def _is_true(value):

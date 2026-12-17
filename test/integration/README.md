@@ -10,7 +10,8 @@ opposite of the offline suites (`test/unit`, `test/update_mtdb`) and are marked
   PATH).
 - Network access to NCBI (and JGI, when its API works).
 - **Stored no-password credentials** at `~/.mycotools/mtdb_credentials.json`
-  (set via `mtdb-manage -s`). A missing store is a hard **error**, not a skip.
+  (set via `mtdb manage -s --jgi_token`), including a JGI session token. A
+  missing store or token is a hard **error**, not a skip.
 
 ## Run
 
@@ -29,9 +30,11 @@ database are never touched.
 ## JGI download API + tape restores
 
 JGI genome downloads use the current **JGI Data Portal API** (see
-`mycotools/jgiDwnld.py`): `mycocosm_file_list` (search) → `request_archived_files`
-(restore) → `download_files` (zip stream), authorized with a signon session
-token. The old `get-directory` XML endpoint was retired by JGI.
+`mycotools/download/jgi.py`): `mycocosm_file_list` (search) →
+`request_archived_files` (restore) → `download_files` (zip stream), authorized
+with a `Bearer` session token copied from an authenticated JGI session and
+supplied via `--token` or the credential store (there is no login exchange).
+The old `get-directory` XML endpoint was retired by JGI.
 
 JGI keeps most files in tape archive (`file_status: PURGED`); the first download
 of a genome requests a restore to disk, which "typically takes less than an hour

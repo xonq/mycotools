@@ -385,13 +385,11 @@ def test_absent_genus_constraint_yields_an_empty_database():
 def test_gen_config_shape_and_values():
     cfg = u.gen_config(
         branch="fungi",
-        forbidden="$MYCODB/log/forbidden.tsv",
         nonpublished="yes",
         jgi=True,
         rank2lineages={"genus": ["ceraceosorus"]},
     )
     assert cfg == {
-        "forbidden": "$MYCODB/log/forbidden.tsv",
         "branch": "fungi",
         "nonpublished": "yes",
         "jgi": True,
@@ -516,7 +514,7 @@ def _make_linked_db(root, branch="fungi"):
     for sub in ("config", "mtdb", "log", "data/fna", "data/faa", "data/gff3"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     (root / "config" / "mtdb.json").write_text(
-        json.dumps(u.gen_config(branch=branch, forbidden="$MYCODB/log/forbidden.tsv"))
+        json.dumps(u.gen_config(branch=branch))
     )
     mtdb().to_sql(str(root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME))
     return {
@@ -623,6 +621,21 @@ def test_init_with_predb_reaches_predb2mtdb(offline_main, monkeypatch, tmp_path)
         offline_main("-i", str(tmp_path / "new"), "-p", str(predb), "--cpu", "3")
     wrk_dir, cpus = hit.value.args
     assert wrk_dir.startswith(f"{tmp_path}/new/log/") and cpus == 3
+
+
+def test_cpu_defaults_to_all_cpus(offline_main, monkeypatch, tmp_path):
+    """Without --cpu, curation uses every available CPU."""
+    predb = tmp_path / "predb.tsv"
+    predb.write_text("")
+    monkeypatch.setattr(u, "read_predb", lambda path: {})
+
+    def _predb2mtdb(predb, refdb, wrk_dir, *a, cpus=1, **k):
+        raise _Reached(cpus)
+
+    monkeypatch.setattr(u, "predb2mtdb", _predb2mtdb)
+    with pytest.raises(_Reached) as hit:
+        offline_main("-i", str(tmp_path / "new"), "-p", str(predb))
+    assert hit.value.args[0] == (os.cpu_count() or 1)
 
 
 def test_init_db_resumes_the_linked_database(monkeypatch, tmp_path, restore_environ):
@@ -799,3 +812,134 @@ def test_exec_rm_overlap_returns_remaining_then_overlap():
     remaining, overlap = u.exec_rm_overlap(ncbi, ["GCA_2.1", "GCA_absent.1"])
     assert list(remaining["assembly_acc"]) == ["GCA_1.1", "GCA_3.1"]
     assert list(overlap["assembly_acc"]) == ["GCA_2.1"]
+
+
+# --------------------------------------------------------------------------- #
+# restriction ledger (`mtdb manage -r`)
+# --------------------------------------------------------------------------- #
+def test_failed_rerun_keeps_restrictions(tmp_ledger_dir):
+    """`--failed` resets failed.tsv; restrictions an older `manage -r` logged
+    there are moved to restricted.tsv first, so they survive the reset. A
+    3-field row ending in a date is a collapsed failure, not a restriction."""
+    failed = tmp_ledger_dir / "failed.tsv"
+    failed.write_text(
+        "#code\tsource\tversion\tattempt_date\n"
+        "GCA_5.1\tncbi\t20230101\t20240101\n"
+        "GCA_1.1\tncbi\tuse-restricted\n"
+        "AcaIng1\tjgi\n"
+        "GCA_9.1\tncbi\t20240101"
+    )
+    barred = u.load_restrictions(str(tmp_ledger_dir))
+    assert barred == {"ncbi": {"GCA_1"}, "jgi": {"acaing1"}}
+    assert failed.read_text().split("\n")[1:] == [
+        "GCA_5.1\tncbi\t20230101\t20240101",
+        "GCA_9.1\tncbi\t20240101",
+    ]
+    assert u.parse_failed(file_path=str(failed), rerun=True) == {}
+    assert u.load_restrictions(str(tmp_ledger_dir)) == barred
+
+
+def test_restriction_without_a_reason_still_excludes(tmp_ledger_dir):
+    """A blank REASON bars the genome; NCBI matching ignores the version and
+    equates GCA_/GCF_ twins, MycoCosm matching ignores case."""
+    dbtools.write_restricted(
+        {
+            "GCF_000417875.1": {"source": "ncbi", "reason": ""},
+            "AcaIng1": {"source": "jgi", "reason": ""},
+        },
+        str(tmp_ledger_dir),
+    )
+    barred = u.load_restrictions(str(tmp_ledger_dir))
+    ncbi = pd.DataFrame({"assembly_acc": ["GCA_000417875.2", "GCA_1.1"]})
+    assert list(u.drop_restricted(ncbi, "assembly_acc", "ncbi", barred)["assembly_acc"]) == ["GCA_1.1"]
+    jgi = pd.DataFrame({"portal": ["acaing1", "Other1"]})
+    assert list(u.drop_restricted(jgi, "portal", "jgi", barred)["portal"]) == ["Other1"]
+
+
+# --------------------------------------------------------------------------- #
+# --save / db2primary / re-initialization
+# --------------------------------------------------------------------------- #
+def _genomes_with_files(tmp_path, n=2):
+    """`n` UST genomes whose data files exist under `tmp_path/raw`."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    add = db2df(str(UST_MTDB)).head(n)
+    for col in ("fna", "faa", "gff3"):
+        paths = []
+        for ome in add["ome"]:
+            path = raw / f"{ome}.{col}"
+            path.write_text("")
+            paths.append(str(path))
+        add[col] = paths
+    return mtdb.pd2mtdb(add)
+
+
+def test_save_writes_only_the_new_genomes_with_full_paths(
+    offline_main, monkeypatch, tmp_path
+):
+    """`-u --save` hands `-a` the acquired genomes alone: the full database
+    would make `-a` copy every existing genome onto itself."""
+    root = tmp_path / "mycotoolsdb"
+    os.environ.update(_make_linked_db(root))
+    full = mtdb(str(UST_MTDB))
+    update = _genomes_with_files(tmp_path)
+    monkeypatch.setattr(u, "rogue_update", lambda *a, **k: (full, update))
+    assert offline_main("-u", "--save") == 0
+    (saved,) = root.glob("log/*/*.mtdb")
+    saved_db = mtdb(str(saved)).set_index("ome")
+    assert set(saved_db) == set(update["ome"])
+    for ome, row in saved_db.items():
+        assert row["fna"] == str(tmp_path / "raw" / f"{ome}.fna")
+
+
+def test_db2primary_does_not_copy_a_genome_onto_itself(tmp_path, restore_environ):
+    os.environ.update(_make_linked_db(tmp_path / "mycotoolsdb"))
+    add = db2df(str(UST_MTDB)).head(1)
+    for col, var in (("fna", "MYCOFNA"), ("faa", "MYCOFAA"), ("gff3", "MYCOGFF3")):
+        path = Path(os.environ[var]) / f"{add['ome'][0]}.{col}"
+        path.write_text(">x\n")
+        add[col] = [str(path)]
+    new_db, _ = u.db2primary(mtdb.pd2mtdb(add), mtdb(), save=True)
+    assert list(new_db["ome"]) == list(add["ome"])
+    assert (Path(os.environ["MYCOFNA"]) / f"{add['ome'][0]}.fna").read_text() == ">x\n"
+
+
+def test_init_db_rerun_continues_from_the_existing_primary(
+    monkeypatch, tmp_path, restore_environ
+):
+    """Rerunning `--init` on a populated root must update it, not start from
+    an empty database (which reacquires and renames every genome)."""
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "mycotoolsdb"
+    os.environ.update(_make_linked_db(root))
+    mtdb(str(UST_MTDB)).to_sql(str(root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME))
+    orig_db, _, _ = u.init_db(f"{root}/", "20260101", "fungi", False, False, {})
+    assert len(orig_db) == 42
+
+
+def test_init_db_does_not_shadow_a_legacy_flat_primary(
+    monkeypatch, tmp_path, restore_environ
+):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "mycotoolsdb"
+    os.environ.update(_make_linked_db(root))
+    (root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME).unlink()
+    (root / "mtdb" / "20240101.mtdb").write_text(UST_MTDB.read_text())
+    orig_db, _, _ = u.init_db(f"{root}/", "20260101", "fungi", False, False, {})
+    assert len(orig_db) == 42
+    assert not (root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME).exists()
+
+
+def test_prep_predb_opts_references_an_mtdb(monkeypatch, tmp_path):
+    """gen_omes indexes the reference by accession, which a DataFrame cannot."""
+    monkeypatch.setattr(u, "read_predb", lambda path: {})
+    seen = {}
+
+    def _predb2mtdb(predb, refdb, *a, **k):
+        seen["refdb"] = refdb
+        return mtdb(), []
+
+    monkeypatch.setattr(u, "predb2mtdb", _predb2mtdb)
+    u.prep_predb_opts("x.tsv", db2df(str(UST_MTDB)), str(tmp_path) + "/", 1, False)
+    assert isinstance(seen["refdb"], mtdb)
+    assert "GCF_000417875.1" in seen["refdb"].set_index("assembly_acc")

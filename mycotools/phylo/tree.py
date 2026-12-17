@@ -410,7 +410,8 @@ def prep_fasta_path_input(fasta_path, output_dir):
             dir_name = re.sub(
                 r"\..*?$", "_tree", Path(os.path.abspath(fasta_path)).name
             )
-            out_dir = output_dir + "/" + dir_name
+            # no -o: name the output after the fasta, in the working directory
+            out_dir = str(Path.cwd()) + "/" + dir_name
             if not Path(out_dir).is_dir():
                 Path(out_dir).mkdir()
             out_dir = format_path(out_dir)

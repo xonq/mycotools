@@ -31,6 +31,7 @@ from mycotools.lib.kontools import (
     write_json,
 )
 from mycotools.lib import mtdb_sql
+from mycotools.lib.mtdb_sql import UNPUBLISHED, is_published, normalize_published  # noqa: F401  (re-exported)
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -116,14 +117,15 @@ class mtdb(dict):
     @staticmethod
     def pd2mtdb(df: "pd.DataFrame") -> "mtdb":  # legacy integration
         df = df.fillna("")
-        for i, row in df.iterrows():
-            if not row["gff3"]:
-                row["gff3"] = os.environ["MYCOGFF3"] + row["ome"] + ".gff3"
-            if not row["faa"]:
-                row["faa"] = os.environ["MYCOFAA"] + row["ome"] + ".faa"
-            if not row["fna"]:
-                row["fna"] = os.environ["MYCOFNA"] + row["ome"] + ".fna"
-        db = mtdb({x: list(df[x]) for x in mtdb.columns})
+        # fill default paths column-wise: rows yielded by `iterrows` are copies,
+        # so assigning to them never reached `df`
+        data = {x: list(df[x]) for x in mtdb.columns}
+        for col, var in (("gff3", "MYCOGFF3"), ("faa", "MYCOFAA"), ("fna", "MYCOFNA")):
+            data[col] = [
+                path if path else os.environ[var] + ome + "." + col
+                for ome, path in zip(data["ome"], data[col])
+            ]
+        db = mtdb(data)
         return db
 
     def db2df(self, db_path: str, add_paths: bool = True) -> Dict[str, list]:
@@ -192,8 +194,14 @@ class mtdb(dict):
                     f"{df['taxonomy'][-1]!r}"
                 )
             df["taxonomy"][-1]["genus"] = df["genus"][-1]
-            df["taxonomy"][-1]["species"] = df["genus"][-1] + " " + df["species"][-1]
+            # stripped as the SQLite reader does, so a blank species reads the
+            # same from either backend
+            df["taxonomy"][-1]["species"] = (
+                df["genus"][-1] + " " + df["species"][-1]
+            ).strip()
             df["taxonomy"][-1]["strain"] = df["strain"][-1]
+            # `0` is the canonical unpublished value; older files left it blank
+            df["published"][-1] = mtdb_sql.normalize_published(df["published"][-1])
 
         if not add_paths:
             return df
@@ -201,10 +209,14 @@ class mtdb(dict):
         # environment on each access, which otherwise dominates load time and
         # makes it scale with the size of the user's shell environment
         env = mtdb_sql.read_path_env()
+        # each path column is abbreviated independently on export, so each is
+        # expanded independently here (as `mtdb_sql._resolve_paths` does)
+        path_cols = (("fna", "MYCOFNA"), ("faa", "MYCOFAA"), ("gff3", "MYCOGFF3"))
         needs_env = [
-            i
+            (i, col, var)
+            for col, var in path_cols
             for i, ome in enumerate(df["ome"])
-            if not df["fna"][i] or df["fna"][i] == ome + ".fna"
+            if not df[col][i] or df[col][i] == ome + "." + col
         ]
         if not needs_env:
             return df
@@ -213,12 +225,8 @@ class mtdb(dict):
                 "You are not connected to a primary MTDB. "
                 + "Standalone databases need absolute paths"
             )
-        fna_dir, faa_dir, gff3_dir = env["MYCOFNA"], env["MYCOFAA"], env["MYCOGFF3"]
-        for i in needs_env:
-            ome = df["ome"][i]
-            df["fna"][i] = fna_dir + ome + ".fna"
-            df["faa"][i] = faa_dir + ome + ".faa"
-            df["gff3"][i] = gff3_dir + ome + ".gff3"
+        for i, col, var in needs_env:
+            df[col][i] = env[var] + df["ome"][i] + "." + col
 
         return df
 
@@ -250,8 +258,7 @@ class mtdb(dict):
                     if k not in {"species", "genus", "strain"}
                 }
             row["taxonomy"] = json.dumps(taxonomy) if taxonomy else "{}"
-            if not row.get("published"):
-                row["published"] = ""
+            row["published"] = mtdb_sql.normalize_published(row.get("published"))
             rows.append(
                 [ome]
                 + [
@@ -554,10 +561,11 @@ class mtdb(dict):
         )
 
     def extract_pub(self) -> "mtdb":
-        """Extract only published and usable genomes"""
+        """Extract only published and usable genomes; `0` (and blank, None,
+        NaN, False) marks a genome use-restricted"""
         new_db = mtdb().set_index()
         for ome, row in self.items():
-            if row["published"]:
+            if is_published(row["published"]):
                 new_db[ome] = row
         return new_db
 
@@ -575,6 +583,127 @@ def load_omes(db_path: str, omes: Iterable[str], add_paths: bool = True) -> "mtd
     if mtdb_sql.is_sqlite(db_path):
         return mtdb(mtdb_sql.select_omes(db_path, omes, add_paths=add_paths))
     return mtdb(db_path, add_paths=add_paths).set_index("ome").extract_ome(omes)
+
+
+#: header names a downloader accepts as its accession column
+_ACC_HEADERS = {"assembly_acc", "Assembly Accession"}
+
+#: labels that, as the first value of a positionally-selected column, mark that
+#: first line as a header naming the column rather than an accession
+_POSITIONAL_HEADER_LABELS = {
+    "acc", "accession", "accessions", "assembly", "assembly accession",
+    "assembly_acc", "biosample", "biosamples", "portal", "portals", "run",
+    "runs", "sra",
+}
+
+
+def _looks_like_mtdb(fields: "list[str]") -> bool:
+    """A headerless `.mtdb` row: up to 14 fields, a JSON taxonomy in field 5."""
+    return 4 < len(fields) <= len(mtdb.columns) and fields[4].startswith("{")
+
+
+def read_accession_table(
+    path: str, column: "Optional[str | int]" = None, source: Optional[str] = None
+) -> "tuple[pd.DataFrame, str | int, str]":
+    """Read a downloader's input file, inferring its layout from the first line.
+
+    Returns (df, column, kind), where `column` names the accession column and
+    `kind` is one of:
+
+      - "mtdb":  an MTDB, with or without its `#ome...` header row (or a SQLite
+                 database); columns carry the MTDB names, so the accession
+                 column is `assembly_acc` rather than the leading `ome`
+      - "table": a table whose header row names its columns
+      - "list":  no header; positional columns (a plain accession list is the
+                 single column 0)
+
+    `column` overrides the accession column: an integer picks a column by
+    position, a string by name. With `source`, input holding a `source` column
+    is narrowed to that source's rows, so an MTDB mixing NCBI and JGI genomes
+    can be handed to either downloader."""
+    import csv
+    import pandas as pd
+
+    path = format_path(path)
+    if mtdb_sql.is_sqlite(path):
+        first = None
+    else:
+        first = []
+        with open(path, "r") as raw:
+            for line in raw:
+                if line.strip():
+                    first = line.rstrip("\n").split("\t")
+                    break
+    header = [h.lstrip("#").strip() for h in first] if first else []
+
+    # text is read verbatim: every field a string, quotes kept, blanks as ""
+    read = dict(sep="\t", dtype=str, keep_default_na=False, quoting=csv.QUOTE_NONE)
+    has_header = bool(_ACC_HEADERS.intersection(header)) or (
+        isinstance(column, str) and not column.isdigit() and column in header
+    )
+    if first is None:  # a SQLite database
+        kind = "mtdb"
+        df = mtdb(path, add_paths=False).reset_index()
+        df["taxonomy"] = [
+            json.dumps({k: v for k, v in t.items() if k not in {"genus", "species", "strain"}})
+            for t in df["taxonomy"]
+        ]
+        df = pd.DataFrame({c: list(df[c]) for c in mtdb.columns})
+    elif header and header[0] == "ome" and "assembly_acc" in header:
+        kind = "mtdb"  # exported with --headers
+        df = pd.read_csv(path, **read)
+    elif _looks_like_mtdb(first):
+        kind = "mtdb"  # exported without --headers; rows may omit trailing fields
+        df = pd.read_csv(path, header=None, names=mtdb.columns, **read)
+    elif has_header:
+        kind = "table"
+        df = pd.read_csv(path, **read)
+    else:
+        kind = "list"
+        df = pd.read_csv(path, header=None, **read)
+    df.columns = [c.lstrip("#").strip() if isinstance(c, str) else c for c in df.columns]
+    if "assembly_acc" not in df.columns and "Assembly Accession" in df.columns:
+        df = df.rename(columns={"Assembly Accession": "assembly_acc"})
+
+    if column is not None and str(column).isdigit():
+        index = int(column)
+        if index >= len(df.columns):
+            raise ValueError(
+                f"column {index} requested, but {path} has {len(df.columns)} column(s)"
+            )
+        column = df.columns[index]
+        # a header row that names no `assembly_acc` column is read as data;
+        # drop it rather than pass its label on as an accession
+        if kind == "list" and len(df) and (
+            first[0].startswith("#")
+            or str(df[column].iloc[0]).strip().lower() in _POSITIONAL_HEADER_LABELS
+        ):
+            df = df.iloc[1:].reset_index(drop=True)
+    elif column is not None:
+        if column not in df.columns:
+            raise ValueError(
+                f"no column {column!r} in {path}; columns are "
+                + ", ".join(str(c) for c in df.columns)
+            )
+    elif "assembly_acc" in df.columns:
+        column = "assembly_acc"
+    elif len(df.columns) == 1:
+        column = df.columns[0]
+    else:
+        raise ValueError(
+            f"cannot tell which of the {len(df.columns)} columns in {path} holds "
+            "accessions; give a header row with an `assembly_acc` column, or name "
+            "the column with -c"
+        )
+
+    if source and "source" in df.columns:
+        keep = df["source"].astype(str).str.lower() == source.lower()
+        skipped = int((~keep).sum())
+        if skipped:
+            logger.info(f"Skipping {skipped} non-{source} genome(s) in {path}")
+        df = df[keep].reset_index(drop=True)
+
+    return df, column, kind
 
 
 def db_stem(db_path: Optional[str]) -> str:
@@ -681,6 +810,9 @@ def store_login(
     # create the file with restrictive permissions *before* writing the secret,
     # so the token is never briefly exposed with a broader umask
     fd = os.open(info_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # the mode above only applies on creation; tighten a pre-existing file
+    # before the token is written to it
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as out:
         json.dump(data, out)
     os.chmod(info_path, 0o600)
@@ -752,26 +884,45 @@ def login_check(info_path="~/.mycotools/mtdb_key", ncbi=True, jgi=True, encrypt=
     #   2. unencrypted store        (store_login)     - no password required
     #   3. interactive prompt       (get_login)        - not persisted
     if Path(format_path(info_path)).is_file():
-        from cryptography.fernet import Fernet
+        from cryptography.fernet import Fernet, InvalidToken
         from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
         from cryptography.hazmat.primitives import hashes
 
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=480000,
-        )
-        print(flush=True)
-        if sys.stdin.isatty():
-            hash_pwd = getpass.getpass(prompt="MTDB login password (stdin allowed): ")
-        else:
-            hash_pwd = sys.stdin.readline().rstrip()
-        key = base64.urlsafe_b64encode(kdf.derive(hash_pwd.encode("utf-8")))
-        fernet = Fernet(key)
         with open(format_path(info_path), "rb") as raw_file:
             data = raw_file.read()
-        decrypted = fernet.decrypt(data)
+        print(flush=True)
+        interactive = sys.stdin.isatty()
+        # a mistyped password is re-prompted interactively; piped stdin has
+        # exactly one password to offer
+        attempts = 3 if interactive else 1
+        decrypted = None
+        for attempt in range(attempts):
+            if interactive:
+                hash_pwd = getpass.getpass(
+                    prompt="MTDB login password (stdin allowed): "
+                )
+            else:
+                hash_pwd = sys.stdin.readline().rstrip()
+            # a PBKDF2HMAC instance can only derive once
+            kdf = PBKDF2HMAC(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=salt,
+                iterations=480000,
+            )
+            key = base64.urlsafe_b64encode(kdf.derive(hash_pwd.encode("utf-8")))
+            try:
+                decrypted = Fernet(key).decrypt(data)
+                break
+            except InvalidToken:
+                if attempt + 1 < attempts:
+                    logger.error("Incorrect MycotoolsDB password, try again")
+        if decrypted is None:
+            logger.error(
+                "Incorrect MycotoolsDB password. Rerun `mtdb manage -p` to reset "
+                "stored credentials."
+            )
+            sys.exit(8)
         data = decrypted.decode("UTF-8").split("\t")
         if len(data) != 2:
             logger.error("BAD PASSWORD FILE. Delete ~/.mycotools/mtdb_key to reset.")
@@ -806,6 +957,109 @@ def log_editor(log, ome, edit):
 
     with open(log, "w") as towrite:
         towrite.write(new_data)
+
+
+#: header of `log/restricted.tsv`, the ledger of genomes `mtdb manage -r` bars
+RESTRICTED_HEADER = "#accession\tsource\treason"
+_RESTRICTABLE_SOURCES = {"ncbi", "jgi"}
+
+
+def restricted_key(acc, source):
+    """Normalize an accession for restriction matching.
+
+    An NCBI restriction bars the assembly, not one record of it: the version
+    suffix is dropped and GenBank/RefSeq twins (GCA_/GCF_) are equated, so a
+    new version or the paired record is still barred. MycoCosm portals are
+    matched case-insensitively."""
+    acc = str(acc).strip()
+    if str(source).lower() == "ncbi":
+        acc = re.sub(r"\.\d+$", "", acc.upper())
+        return re.sub(r"^GCF_", "GCA_", acc)
+    return acc.lower()
+
+
+def _is_legacy_restriction(fields):
+    """Whether a `failed.tsv` row was written by an older `mtdb manage -r`.
+
+    Failures are always logged with four fields (code, source, version, date);
+    restrictions were logged with three (accession, source, reason) or fewer.
+    A three-field row ending in a YYYYmmdd date is a failure whose blank version
+    an older `manage` collapsed away, not a restriction."""
+    if len(fields) < 2 or fields[1].strip().lower() not in _RESTRICTABLE_SOURCES:
+        return False
+    if len(fields) >= 4:
+        return False
+    return not (len(fields) == 3 and re.fullmatch(r"\d{8}", fields[2].strip()))
+
+
+def _read_restricted_file(path):
+    restricted = {}
+    if not Path(path).is_file():
+        return restricted
+    with open(path, "r") as raw:
+        for line in raw:
+            if line.startswith("#") or not line.strip():
+                continue
+            fields = line.rstrip("\r\n").split("\t")
+            fields += [""] * (3 - len(fields))
+            restricted[fields[0].strip()] = {
+                "source": fields[1].strip().lower(),
+                "reason": fields[2].strip(),
+            }
+    return restricted
+
+
+def write_restricted(restricted, log_dir):
+    """Write the restriction ledger (`{accession: {source, reason}}`)."""
+    with atomic_write(str(Path(log_dir) / "restricted.tsv")) as out:
+        out.write(RESTRICTED_HEADER + "\n")
+        for acc in sorted(restricted):
+            info = restricted[acc]
+            out.write(f"{acc}\t{info['source']}\t{info.get('reason', '')}\n")
+
+
+def migrate_restrictions(log_dir):
+    """Move restrictions an older `mtdb manage -r` logged in `failed.tsv` into
+    `restricted.tsv`, so resetting the failure ledger cannot discard them.
+    Returns the number migrated."""
+    failed_path = Path(log_dir) / "failed.tsv"
+    if not failed_path.is_file():
+        return 0
+    with open(failed_path, "r") as raw:
+        lines = raw.read().split("\n")
+    keep, moved = [], {}
+    for line in lines:
+        fields = line.rstrip("\r").split("\t")
+        if line.startswith("#") or not line.strip() or not _is_legacy_restriction(fields):
+            keep.append(line)
+            continue
+        fields += [""] * (3 - len(fields))
+        moved[fields[0].strip()] = {
+            "source": fields[1].strip().lower(),
+            "reason": fields[2].strip(),
+        }
+    if not moved:
+        return 0
+    restricted = _read_restricted_file(Path(log_dir) / "restricted.tsv")
+    for acc, info in moved.items():
+        restricted.setdefault(acc, info)
+    write_restricted(restricted, log_dir)
+    with atomic_write(str(failed_path)) as out:
+        out.write("\n".join(keep))
+    logger.info(
+        "Moved %d restriction(s) from %s to %s",
+        len(moved),
+        failed_path,
+        Path(log_dir) / "restricted.tsv",
+    )
+    return len(moved)
+
+
+def read_restricted(log_dir):
+    """Return the restriction ledger as `{accession: {source, reason}}`,
+    migrating any restrictions still kept in `failed.tsv` first."""
+    migrate_restrictions(log_dir)
+    return _read_restricted_file(Path(log_dir) / "restricted.tsv")
 
 
 def read_log(log, columns="", sep="\t"):
@@ -853,7 +1107,10 @@ def primary_db(path="$MYCODB", verbose=True):
     dates = [x.replace(".mtdb", "") for x in basenames if re.search(r"^\d+\.mtdb$", x)]
     primary = "19991231"  # arbitrary primary for sorting
     for date in dates:
-        dtDate = datetime.datetime.strptime(date, "%Y%m%d")
+        try:
+            dtDate = datetime.datetime.strptime(date, "%Y%m%d")
+        except ValueError:  # a numeric name that is not a date, e.g. `1.mtdb`
+            continue
         dtMast = datetime.datetime.strptime(primary, "%Y%m%d")
         if dtDate > dtMast:
             primary = date
@@ -1058,8 +1315,12 @@ def query_ncbi4taxonomy(genus, api_key, king, rank, count=0):
         logger.warning(f"{genus} TaxID acquisition failed")
         return None, count
 
-    # for each taxID acquired, fetch the actual taxonomy information
+    # for each taxID acquired, fetch the actual taxonomy information; the
+    # first TaxID whose lineage falls in kingdom `king` is used, so each ID
+    # must be fetched until one matches (a genus name can recur across
+    # kingdoms)
     taxid = 0
+    lineages = []
     for tax in ids:
         if not api_key and count >= 2:
             time.sleep(1)
@@ -1068,38 +1329,33 @@ def query_ncbi4taxonomy(genus, api_key, king, rank, count=0):
             time.sleep(1)
             count = 0
 
-    for attempt in range(5):
-        try:
-            handle = Entrez.efetch(db="Taxonomy", id=tax, remode="xml")
-            records = Entrez.read(handle)
-            if records:
-                lineages = records[0]["LineageEx"]
-            else:
-                lineages = []
-            break
-        except:
-            time.sleep(3)
-            lineages = []
-            count = 0
-    #            handle = Entrez.efetch(db="Taxonomy", id=tax, remode = "xml")
-    #           records = Entrez.read(handle)
-    #          lineages = records[0]['LineageEx']
-    #         break
+        tax_lineages = []
+        for attempt in range(5):
+            try:
+                handle = Entrez.efetch(db="Taxonomy", id=tax, remode="xml")
+                records = Entrez.read(handle)
+                if records:
+                    tax_lineages = records[0]["LineageEx"]
+                break
+            except:
+                time.sleep(3)
+                tax_lineages = []
+                count = 0
+        count += 1
 
-    count += 1
-    # for each lineage, if it is a part of the kingdom, `king`,
-    # use that TaxID if there are multiple TaxIDs, use the first one found
-    if king:
-        for lineage in lineages:
-            if lineage["Rank"].lower() == rank.lower():
-                if lineage["ScientificName"].lower() == king.lower():
-                    taxid = tax
-                    if len(ids) > 1:
-                        logger.warning("Multiple Tax IDs: " + str(ids))
-                    break
-    else:
-        for lineage in lineages:
-            taxid = tax
+        if king:
+            if any(
+                lineage["Rank"].lower() == rank.lower()
+                and lineage["ScientificName"].lower() == king.lower()
+                for lineage in tax_lineages
+            ):
+                taxid, lineages = tax, tax_lineages
+                if len(ids) > 1:
+                    logger.warning("Multiple Tax IDs: " + str(ids))
+                break
+        elif tax_lineages:
+            taxid, lineages = tax, tax_lineages
+            break
 
     if taxid == 0:
         logger.warning(f"{genus} not recovered in {king}")
@@ -1163,7 +1419,7 @@ def parse_user_config(mtdb_config_file=format_path("~/.mycotools/config.json")):
 
 
 def mtdb_disconnect(mtdb_config_file=format_path("~/.mycotools/config.json")):
-    user_config = parse_user_config()
+    user_config = parse_user_config(mtdb_config_file)
     user_config["active"] = False
     write_json(user_config, mtdb_config_file)
 
@@ -1181,7 +1437,7 @@ def mtdb_initialize(
     mycodb_loc, mtdb_config_file=format_path("~/.mycotools/config.json"), init=False
 ):
 
-    user_config = parse_user_config()
+    user_config = parse_user_config(mtdb_config_file)
     # to maintain legacy installs
     if "log" not in user_config:
         user_config["log"] = {}

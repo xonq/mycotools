@@ -14,7 +14,7 @@ import argparse
 from collections import defaultdict
 from mycotools.lib.kontools import format_path, mk_output, setup_logging
 from mycotools.lib.biotools import gff2list, list2gff, gff3_comps, gff2_comps, gtf_comps
-from mycotools.lib.dbtools import mtdb, primary_db
+from mycotools.lib.dbtools import is_published, mtdb, primary_db
 from mycotools.utils.cur_gff3 import rename_and_organize
 from pathlib import Path
 
@@ -291,7 +291,9 @@ def prep_mtdb_update(new_gff, ome, db):
         "assemblyPath": [db[ome]["fna"]],
         "gffPath": [new_gff_path],
         "source": [db[ome]["source"]],
-        "useRestriction (yes/no)": [db[ome]["published"]],
+        "useRestriction (yes/no)": [
+            "no" if is_published(db[ome]["published"]) else "yes"
+        ],
         "published": [db[ome]["published"]],
     }
     new_db, failed = predb2mtdb(

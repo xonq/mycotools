@@ -40,8 +40,10 @@ def gff2gff3(gff_list, ome, jgi_ome):
             gene_dict[name]["transcript"] = transcript
             exon_dict[name] += 1
             exon_id = "ID=exon_" + transcript + "_" + str(exon_dict[name])
-            par_id = "mRNA_" + transcript
-            entry["attributes"] = exon_id + ";Parent=" + par_id + ";Alias=" + name
+            # no Parent yet, as with CDS: the pass below adds it from the same
+            # transcript the mRNA is built from. Adding one here as well wrote
+            # every exon with a duplicated `Parent=` tag
+            entry["attributes"] = exon_id + ";Alias=" + name
         elif entry["type"] == "CDS":
             name = re.search(comps2["id"], entry["attributes"])[1]
             protein = re.search(comps2["prot"], entry["attributes"])[1]
@@ -132,45 +134,64 @@ def gff2gff3(gff_list, ome, jgi_ome):
     return out_list
 
 
+def overlapping_gene_groups(gene_coords):
+    """Group gene models into loci of transitively overlapping models.
+
+    `gene_coords` is an iterable of (seqid, strand, start, end, alias). Models
+    only group with others on the same sequence AND strand: JGI GFF2 lists one
+    model per transcript, so same-strand overlap is how alternate transcripts of
+    a locus show up, whereas opposite-strand overlap (shared UTRs, nested or
+    antisense genes) is two distinct genes. Overlap is strict, as before - two
+    models that merely abut do not group.
+
+    Returns a list of sorted alias lists, one per locus with >1 model. Each
+    alias appears in at most one group."""
+    by_strand = defaultdict(list)
+    for seqid, strand, start, end, alias in gene_coords:
+        by_strand[(seqid, strand)].append((min(start, end), max(start, end), alias))
+
+    groups = []
+    for models in by_strand.values():
+        # sweep by start: a model joins the open locus when it starts before
+        # the locus's furthest end, which yields connected components of the
+        # pairwise-overlap graph in one pass
+        group, group_end = [], None
+        for start, end, alias in sorted(models):
+            if group and start < group_end:
+                group.append(alias)
+                group_end = max(group_end, end)
+            else:
+                if len(group) > 1:
+                    groups.append(sorted(group))
+                group, group_end = [alias], end
+        if len(group) > 1:
+            groups.append(sorted(group))
+    return groups
+
+
 def resolve_alternate_splicing(gff):
+    """Merge alternate transcripts of a locus under a single gene.
+
+    JGI GFF2 carries no gene features, so add_genes makes one gene per model;
+    models overlapping on the same strand are taken to be alternate transcripts
+    and their RNAs are reparented to the first gene, whose Alias accumulates
+    theirs (`a|b`) and whose coordinates span them all."""
     # this is a hack job and should be done during add_genes
-    contig2gene, a2z, a2gi = defaultdict(dict), defaultdict(list), {}
+    a2z, a2gi, gene_coords = defaultdict(list), {}, []
     for i, entry in enumerate(gff):
         alias = re.search(gff3_comps()["Alias"], entry["attributes"])[1]
         if entry["type"] == "gene":
             a2gi[alias] = i
-            contig = entry["seqid"]
-            start, end = entry["start"], entry["end"]
-            gene = re.search(gff3_comps()["id"], entry["attributes"])[1]
-            contig2gene[contig][gene] = (start, end, alias)
+            gene_coords.append(
+                (entry["seqid"], entry["strand"], entry["start"], entry["end"], alias)
+            )
         a2z[alias].append(entry)
 
-    gene2gene = defaultdict(list)
-    for contig, gene_dict in contig2gene.items():
-        genes = list(gene_dict.keys())
-        for i0, gene0 in enumerate(genes):
-            s0, e0, a0 = gene_dict[gene0]
-            for i1, gene1 in enumerate(genes[i0 + 1 :]):
-                s1, e1, a1 = gene_dict[gene1]
-                if max(s0, s1) < min(e0, e1):
-                    gene2gene[a0].append(a1)
-            if not gene2gene[a0]:
-                del gene2gene[a0]
-
-    final = []
-    while gene2gene:
-        a0 = list(gene2gene.keys())[0]
-        az = gene2gene[a0]
-        all_hits = set(az)
-        for a1 in az:
-            for a2 in gene2gene[a1]:
-                if a2 not in all_hits:
-                    all_hits.add(a2)
-                    az.append(a2)
-        full = sorted({a0}.union(set(az)))
-        final.append(full)
-        for a in full:
-            del gene2gene[a]
+    # previously any overlap merged regardless of strand, and the grouping only
+    # followed overlaps forward, so a model could land in two groups; its gene
+    # was then deleted twice, the second deletion removing the unrelated entry
+    # that followed it (typically another model's mRNA)
+    final = overlapping_gene_groups(gene_coords)
 
     todel = []
     for accs in final:

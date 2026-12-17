@@ -12,7 +12,9 @@ from mycotools.lib.dbtools import (
     encrypt_pw,
     get_login,
     read_plain_login,
+    read_restricted,
     store_login,
+    write_restricted,
     PLAIN_LOGIN_PATH,
 )
 from mycotools.lib import mtdb_sql
@@ -20,6 +22,9 @@ from mycotools.lib.kontools import format_path, read_json, setup_logging
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# the password-encrypted credential store (see dbtools.encrypt_pw/login_check)
+ENCRYPTED_LOGIN_PATH = "~/.mycotools/mtdb_key"
 
 
 def ome_list(db_path):
@@ -80,35 +85,70 @@ def rm_outdated(omes, yes=False):
             raise KeyError("cache removal stopped")
 
 
+def rm_from_primary(db_path, omes):
+    """Delete genomes by ome from the primary MTDB, in place. A SQLite primary
+    drops the rows; a flat-file primary is rewritten without them (atomically),
+    keeping its header line if it had one. Their biofiles are left for
+    `mtdb manage -c` to clear."""
+    omes = set(omes)
+    if mtdb_sql.is_sqlite(db_path):
+        return mtdb_sql.delete_omes(db_path, omes)
+    with open(db_path, "r") as raw:
+        headers = raw.readline().startswith("#")
+    db = mtdb(db_path).set_index("ome")
+    removed = 0
+    for ome in omes:
+        if ome in db:
+            del db[ome]
+            removed += 1
+    db.reset_index().df2db(db_path, headers=headers)
+    return removed
+
+
 def restrictions(
-    db, restr_list, mtdb_config=format_path("~/.mycotools/config.json"), yes=False
+    db,
+    restr_list,
+    yes=False,
+    db_path=None,
+    log_dir=None,
 ):
-    mtdb_config = read_json(mtdb_config)
-    restr_path = mtdb_config[mtdb_config["active"]]["MYCODB"] + "../log/failed.tsv"
+    """Add `restr_list` ([ACCESSION, SOURCE, REASON]) to the restriction ledger
+    (`log/restricted.tsv`), which `mtdb update` excludes from every download;
+    accessions already in the MTDB `db` (indexed by assembly_acc) are deleted
+    from the primary at `db_path` once confirmed."""
+    if log_dir is None:
+        if "MYCODB" not in os.environ:
+            logger.error("Link a MycotoolsDB via `mtdb -i <MTDB_DIR>`")
+            sys.exit(1)
+        log_dir = format_path("$MYCODB/../log/", force_dir=True)
 
-    try:
-        with open(restr_path, "r") as raw:
-            restricted = [x.rstrip().split() for x in raw]
-    except FileNotFoundError:
-        restricted = []
-
-    accs = set(x[0] for x in restricted)
+    # restrictions live apart from failed.tsv, which `mtdb update --failed`
+    # resets; reading migrates any an older `manage` logged there
+    restricted = read_restricted(log_dir)
     for r, s, reason in restr_list:
-        if s.lower() in {"ncbi", "jgi"} and r not in accs:
-            restricted.append([r, s.lower(), str(reason)])
+        if s.lower() in {"ncbi", "jgi"} and r not in restricted:
+            restricted[r] = {"source": s.lower(), "reason": str(reason or "")}
             logger.info("%s %s", r, s)
 
-    in_db = [x[0] for x in restricted if x[0] in db]
-    while in_db:
+    # only the accessions being restricted now
+    in_db = sorted(
+        {r for r, s, _ in restr_list if s.lower() in {"ncbi", "jgi"} and r in db}
+    )
+    if in_db:
         if not yes:
-            check = input("Some restrictions are in the MTDB. Delete them? [y/N]: ")
-            if check.lower() in {"yes", "y"}:
-                break
-            else:
+            check = input(
+                f"{len(in_db)} restricted genome(s) are in the MTDB. "
+                + "Delete them? [y/N]: "
+            )
+            if check.lower() not in {"yes", "y"}:
                 sys.exit(1)
+        omes = [db[acc]["ome"] for acc in in_db]
+        if db_path is None:
+            db_path = primary_db()
+        removed = rm_from_primary(db_path, omes)
+        logger.info("Removed %d restricted genome(s) from %s", removed, db_path)
 
-    with open(restr_path, "w") as out:
-        out.write("\n".join(["\t".join(x) for x in restricted]))
+    write_restricted(restricted, log_dir)
 
 
 def migrate(yes=False):
@@ -143,6 +183,69 @@ def migrate(yes=False):
     return 0
 
 
+JGI_TIMEOUT_WARNING = (
+    "WARNING: JGI session tokens time out. Once the stored token expires, "
+    "MycoCosm requests fail (HTTP 401) - including partway through a long "
+    "`mtdb update` - so refresh it by rerunning `mtdb manage` with -p/-s "
+    "--jgi_token, or pass a fresh one via `mtdb update --jgi_token`"
+)
+
+
+def gather_credentials(jgi_token_arg, password):
+    """Return (ncbi_api, jgi_token) to store. A JGI session token is only
+    sought when --jgi_token was passed (`jgi_token_arg` is not None): its value
+    when one was given, otherwise an interactive prompt. Without it, the JGI
+    token is left out of the store entirely."""
+    want_jgi = jgi_token_arg is not None
+    jgi_token = clean_jgi_token(jgi_token_arg) or None
+
+    if password:
+        # re-encrypt the NCBI key already stored (or prompt for one when there
+        # is no store); any previously stored JGI token is not carried over
+        ncbi_api = login_check(jgi=False)[0]
+    elif jgi_token:
+        # the token was given outright, so --jgi_token is usable without a
+        # terminal: an already-stored NCBI key is carried over, and one is
+        # only prompted for when there is a tty to prompt on
+        ncbi_api = None
+        if Path(format_path(ENCRYPTED_LOGIN_PATH)).is_file():
+            # store_login removes the password-encrypted key, so its NCBI key
+            # has to be recovered (password from the tty or stdin) first -
+            # never silently discarded
+            try:
+                ncbi_api = login_check(info_path=ENCRYPTED_LOGIN_PATH, jgi=False)[0]
+            except Exception:
+                logger.error(
+                    "Could not decrypt the NCBI api key in %s; refusing to "
+                    "replace it. Rerun with the MTDB password on stdin, or "
+                    "delete that file to discard the key.",
+                    ENCRYPTED_LOGIN_PATH,
+                )
+                sys.exit(1)
+        elif Path(format_path(PLAIN_LOGIN_PATH)).is_file():
+            ncbi_api = read_plain_login()[0]
+        if not ncbi_api:
+            if sys.stdin.isatty():
+                ncbi_api = get_login(ncbi=True, jgi=False)[0]
+            else:
+                logger.warning(
+                    "No NCBI api key stored or supplied; storing the JGI "
+                    "session token alone"
+                )
+    else:
+        ncbi_api, prompted = get_login(ncbi=True, jgi=want_jgi)
+        jgi_token = prompted or None
+
+    if want_jgi and not jgi_token:
+        if password:
+            jgi_token = get_login(ncbi=False, jgi=True)[1]
+        if not jgi_token:
+            logger.error("--jgi_token was requested but no token was supplied")
+            sys.exit(1)
+
+    return ncbi_api, jgi_token
+
+
 def cli():
     parser = argparse.ArgumentParser(
         description="Primary MycotoolsDB management utility"
@@ -160,19 +263,25 @@ def cli():
         "-p",
         "--password",
         action="store_true",
-        help="Encrypt NCBI api key/JGI session token to expedite access",
+        help="Encrypt NCBI api key (and JGI session token with --jgi_token) "
+        + "to expedite access",
     )
     parser.add_argument(
         "-s",
         "--store",
         action="store_true",
-        help="Store NCBI api key/JGI session token WITHOUT a password "
-        + "(unencrypted, chmod 600)",
+        help="Store NCBI api key (and JGI session token with --jgi_token) "
+        + "WITHOUT a password (unencrypted, chmod 600)",
     )
     parser.add_argument(
         "--jgi_token",
-        help="[-s] JGI Data Portal session token (with or without its `Bearer ` "
-        + "prefix); supplied here it is stored without an interactive prompt",
+        nargs="?",
+        const="",
+        default=None,
+        help="[-p, -s] Also store a JGI Data Portal session token for MycoCosm, "
+        + "given here (with or without its `Bearer ` prefix) or prompted for "
+        + "if left blank; WARNING: JGI session tokens time out and must be "
+        + "refreshed by rerunning with --jgi_token. DEFAULT: NCBI api key only",
     )
     parser.add_argument(
         "-r",
@@ -190,43 +299,28 @@ def cli():
     if args.password and args.store:
         logger.error("--password and --store are mutually exclusive")
         sys.exit(1)
-    if args.jgi_token and not args.store:
-        logger.error("--jgi_token requires --store")
+    if args.jgi_token is not None and not (args.password or args.store):
+        logger.error("--jgi_token requires --password or --store")
         sys.exit(1)
-    if args.password:
-        ncbi_api, jgi_token = login_check()
-        encrypt_pw(ncbi_api, jgi_token)
-    if args.store:
-        if args.jgi_token:
-            # the token was given outright, so --jgi_token is usable without a
-            # terminal: an already-stored NCBI key is carried over, and one is
-            # only prompted for when there is a tty to prompt on
-            ncbi_api = None
-            if Path(format_path(PLAIN_LOGIN_PATH)).is_file():
-                ncbi_api = read_plain_login()[0]
-            if not ncbi_api:
-                if sys.stdin.isatty():
-                    ncbi_api = get_login(ncbi=True, jgi=False)[0]
-                else:
-                    logger.warning(
-                        "No NCBI api key stored or supplied; storing the JGI "
-                        "session token alone"
-                    )
-            jgi_token = clean_jgi_token(args.jgi_token)
+    if args.password or args.store:
+        ncbi_api, jgi_token = gather_credentials(args.jgi_token, args.password)
+        if args.password:
+            encrypt_pw(ncbi_api, jgi_token)
         else:
-            ncbi_api, jgi_token = get_login(ncbi=True, jgi=True)
-        store_login(ncbi_api, jgi_token)
+            store_login(ncbi_api, jgi_token)
+        if jgi_token:
+            logger.warning(JGI_TIMEOUT_WARNING)
     if args.restrict:
         restrict_path = format_path(args.restrict)
         with open(restrict_path, "r") as raw:
             restricted = [x.rstrip().split("\t") for x in raw]
-        for v in restricted:
-            if len(v) < 3:
-                v = v + [None]
+        # REASON is optional: pad each row out to [ACCESSION, SOURCE, REASON]
+        restricted = [(v + ["", ""])[:3] for v in restricted if any(v)]
         # loaded here rather than up front so the credential and migration
         # operations do not pay for reading the whole database
-        db = mtdb(primary_db()).set_index("assembly_acc")
-        restrictions(db, restricted, yes=args.yes)
+        db_path = primary_db()
+        db = mtdb(db_path).set_index("assembly_acc")
+        restrictions(db, restricted, yes=args.yes, db_path=db_path)
     if args.clear_cache:
         rm_outdated(set(ome_list(primary_db())), args.yes)
 

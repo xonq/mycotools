@@ -33,7 +33,13 @@ from mycotools.lib.kontools import (
     split_input,
     setup_logging,
 )
-from mycotools.lib.dbtools import clean_api_key, log_editor, login_check, mtdb
+from mycotools.lib.dbtools import (
+    clean_api_key,
+    log_editor,
+    login_check,
+    mtdb,
+    read_accession_table,
+)
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -877,8 +883,49 @@ def main(
     return new_df, rep_failed
 
 
-def get_sra(assembly_acc, fastqdump="fastq-dump", pe=True):
+def _dump_run(srr, fastqdump="fastq-dump", attempts=3):
+    """Prefetch, validate, and dump one SRA run to gzipped fastq(s) in the
+    current directory. `--split-3` writes `<SRR>_1`/`_2` for paired-end runs
+    (plus `<SRR>.fastq.gz` for any unmated reads) and `<SRR>.fastq.gz` for
+    single-end runs, so one command serves either layout. Returns True once a
+    dump succeeds."""
+    for _ in range(attempts):
+        if subprocess.call(["prefetch", srr, "--max-size", "10t"], stdout=subprocess.PIPE):
+            continue
+        if subprocess.call(["vdb-validate", srr], stdout=subprocess.PIPE):
+            continue
+        if subprocess.call(
+            [fastqdump, "--split-3", "--gzip", srr], stdout=subprocess.PIPE
+        ):
+            continue
+        return True
+    return False
 
+
+def _rename_run(srr, assembly_acc, pe=False):
+    """Rename a dumped run's fastqs to `<ACC>_<SRR>[_1|_2|_unpaired].fq.gz`,
+    detecting its layout from the files fastq-dump wrote. Returns the layout
+    ("paired"/"single") or None when nothing was written. `pe` only flags a
+    run that turned out single-end despite paired-end reads being expected."""
+    prefix = f"{assembly_acc}_{srr}"
+    single = Path(f"{srr}.fastq.gz")
+    if Path(f"{srr}_1.fastq.gz").is_file() and Path(f"{srr}_2.fastq.gz").is_file():
+        shutil.move(f"{srr}_1.fastq.gz", f"{prefix}_1.fq.gz")
+        shutil.move(f"{srr}_2.fastq.gz", f"{prefix}_2.fq.gz")
+        if single.is_file():  # reads whose mate is missing
+            shutil.move(str(single), f"{prefix}_unpaired.fq.gz")
+        return "paired"
+    if single.is_file():
+        shutil.move(str(single), f"{prefix}.fq.gz")
+        if pe:
+            logger.warning(f"\t\t{srr} is single-end, not paired-end")
+        return "single"
+    return None
+
+
+def get_sra(assembly_acc, fastqdump="fastq-dump", pe=False):
+    """Download every SRA run for `assembly_acc`. Paired- and single-end runs
+    are both handled; the layout is detected per run rather than assumed."""
     handle = Entrez.esearch(db="SRA", term=assembly_acc)
     ids = Entrez.read(handle)["IdList"]
     for id in ids:
@@ -887,68 +934,28 @@ def get_sra(assembly_acc, fastqdump="fastq-dump", pe=True):
         for record in records:
             srr = re.search(r'Run acc="(S\w+\d+)"', record["Runs"])[1]
             logger.info("\t\t" + srr)
-            cmd, count = 1, 0
-            if pe:
-                while cmd and count < 3:
-                    count += 1
-                    cmd = subprocess.call(
-                        ["prefetch", srr, "--max-size", "10t"], stdout=subprocess.PIPE
-                    )
-                    if cmd:
-                        continue
-                    cmd = subprocess.call(["vdb-validate", srr], stdout=subprocess.PIPE)
-                    if cmd:
-                        continue
-                    cmd = subprocess.call(
-                        [fastqdump, "--split-3", "--gzip", srr], stdout=subprocess.PIPE
-                    )
-                    if Path(f"{srr}_1.fastq.gz").is_file():
-                        #                  if os.path.isfile(srr + '_1.fastq'):
-                        #                        cmd = subprocess.call(['gzip', f'{srr}_1.fastq'])
-                        #                       cmd = subprocess.call(['gzip', f'{srr}_2.fastq'])
-                        shutil.move(
-                            f"{srr}_1.fastq.gz", f"{assembly_acc}_{srr}_1.fq.gz"
-                        )
-                        shutil.move(
-                            f"{srr}_2.fastq.gz", f"{assembly_acc}_{srr}_2.fq.gz"
-                        )
-                    else:
-                        #                        cmd = subprocess.call(['gzip', f'{srr}.fastq'])
-                        logger.warning("file failed or not paired-end")
-            else:
-                while cmd and count < 3:
-                    count += 1
-                    cmd = subprocess.call(["prefetch", srr], stdout=subprocess.PIPE)
-                    if cmd:
-                        continue
-                    cmd = subprocess.call(["vdb-validate", srr], stdout=subprocess.PIPE)
-                    if cmd:
-                        continue
-                    cmd = subprocess.call(
-                        [fastqdump, srr, "--gzip"], stdout=subprocess.PIPE
-                    )
-                    if cmd:
-                        continue
-                    #                    cmd = subprocess.call(['gzip', f'{srr}.fastq'])
-                    if Path(f"{srr}.fastq.gz").is_file():
-                        shutil.move(f"{srr}.fastq.gz", f"{assembly_acc}_{srr}.fq.gz")
-                    else:
-                        logger.error("file failed")
+            if not _dump_run(srr, fastqdump):
+                logger.error(f"\t\t{srr} failed to download")
+                continue
+            if _rename_run(srr, assembly_acc, pe=pe) is None:
+                logger.error(f"\t\t{srr} produced no fastq")
 
 
-def go_sra(df, output=str(Path.cwd()) + "/", pe=True, column="sra"):
+def go_sra(df, output=str(Path.cwd()) + "/", pe=False, column="sra"):
 
     print()
     sra_dir = output + "sra/"
     if not Path(sra_dir).is_dir():
         Path(sra_dir).mkdir()
     os.chdir(sra_dir)
-    fastqdump = find_execs("fastq-dump", exit={"fastq-dump"})
+    deps = {"fastq-dump", "prefetch", "vdb-validate"}
+    find_execs(deps, exit=deps)
+    fastqdump = shutil.which("fastq-dump")
     count = 0
 
     for i, row in df.iterrows():
         logger.info("\t" + row[column])
-        get_sra(row[column], fastqdump[0])
+        get_sra(row[column], fastqdump, pe=pe)
         count += 1
         if count >= 10:
             time.sleep(1)
@@ -978,7 +985,8 @@ def cli():
         "-pe",
         "--paired",
         action="store_true",
-        help="Download paired-end SRAs. (REQUIRES -s)",
+        help="[-s] Expect paired-end SRAs and warn on single-end runs; the "
+        + "read layout is detected automatically either way",
     )
     parser.add_argument(
         "-c", "--column", help='Accession column num/name; DEFAULT ["assembly_acc" | 0]'
@@ -1052,40 +1060,34 @@ def cli():
             )
     else:
         if Path(format_path(args.input)).is_file():
-            ncbi_df = pd.read_csv(args.input, sep="\t", header=None)
-            if not args.column:
-                if "assembly_acc" in ncbi_df.keys():
-                    column = "assembly_acc"
-                    ncbi_column = "Assembly Accession"
-                elif "Assembly Accession" in ncbi_df.keys():
-                    column = "assembly_acc"
-                    ncbi_column = "Assembly Accession"
-                else:
-                    column = 0
-            else:
-                try:
-                    column = ncbi_df.columns[int(0)]
-                    ncbi_column = column
-                except ValueError:  # not an integer
-                    pass
-            if not args.ncbi_column:
-                if args.column is not None:
-                    if column.lower() in {"assembly"}:
-                        ncbi_column = "assembly"
-                    elif column.lower() in {
-                        "genome",
-                        "assembly accession",
-                        "assembly_acc",
-                    }:
-                        ncbi_column = "genome"
-                    elif column.lower() in {"biosample", "biosample accession"}:
-                        ncbi_column = "biosample"
-                    else:
-                        ncbi_column = column.lower()
-                else:
-                    ncbi_column = "genome"
-            else:
+            # an MTDB (with or without --headers), a headed table, or a plain
+            # list; only an MTDB's NCBI genomes are downloaded
+            try:
+                ncbi_df, column, kind = read_accession_table(
+                    args.input, column=args.column, source="ncbi"
+                )
+            except ValueError as error:
+                logger.error(str(error))
+                sys.exit(2)
+            if args.ncbi_column:
                 ncbi_column = args.ncbi_column.lower()
+            elif kind == "mtdb":
+                # an MTDB's assembly_acc holds GenBank/RefSeq assembly accessions
+                ncbi_column = "assembly"
+            elif args.column is not None:
+                name = str(column).lower()
+                if name in {"assembly"}:
+                    ncbi_column = "assembly"
+                elif name in {"genome", "assembly accession", "assembly_acc"}:
+                    ncbi_column = "genome"
+                elif name in {"biosample", "biosample accession"}:
+                    ncbi_column = "biosample"
+                else:
+                    ncbi_column = name
+            elif kind == "table":
+                ncbi_column = "Assembly Accession"
+            else:
+                ncbi_column = "genome"
         else:
             ncbi_df = pd.DataFrame({"assembly_acc": split_input(args.input)})
             column = "assembly_acc"

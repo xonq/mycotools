@@ -118,7 +118,7 @@ def test_logincheck_prefers_encrypted_key_over_plain(monkeypatch, paths):
     # feed a password through both the tty and non-tty code paths
     monkeypatch.setattr(dbtools.getpass, "getpass", lambda prompt="": "pw")
     monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
-    with pytest.raises(Exception):
+    with pytest.raises(SystemExit):
         dbtools.login_check(info_path=paths["enc"])
 
 
@@ -176,3 +176,121 @@ def test_encrypt_pw_removes_plain_store(monkeypatch, paths):
     dbtools.encrypt_pw("K", TOKEN, info_path=paths["enc"])
     assert os.path.exists(paths["enc"])  # encrypted key written
     assert not os.path.exists(paths["plain"])  # plaintext store removed
+
+
+# --- mtdb manage: the JGI token is only stored when --jgi_token asks for it ---
+
+import mycotools.mtdb.manage as manage
+
+
+def _no_prompt(monkeypatch, ncbi="K", jgi=TOKEN):
+    calls = []
+
+    def fake_get_login(ncbi_flag, jgi_flag):
+        calls.append((ncbi_flag, jgi_flag))
+        return (ncbi if ncbi_flag else None, jgi if jgi_flag else None)
+
+    monkeypatch.setattr(
+        manage, "get_login", lambda ncbi, jgi: fake_get_login(ncbi, jgi)
+    )
+    return calls
+
+
+def test_manage_store_without_jgi_token_skips_jgi(monkeypatch):
+    calls = _no_prompt(monkeypatch)
+    assert manage.gather_credentials(None, password=False) == ("K", None)
+    assert calls == [(True, False)]  # never prompted for a JGI token
+
+
+def test_manage_store_bare_jgi_token_prompts_for_it(monkeypatch):
+    calls = _no_prompt(monkeypatch)
+    assert manage.gather_credentials("", password=False) == ("K", TOKEN)
+    assert calls == [(True, True)]
+
+
+def test_manage_store_given_jgi_token_carries_stored_ncbi(monkeypatch, paths):
+    dbtools.store_login("OLD", "", info_path=paths["plain"], encrypted_path=paths["enc"])
+    monkeypatch.setattr(manage, "PLAIN_LOGIN_PATH", paths["plain"])
+    monkeypatch.setattr(manage, "read_plain_login", lambda: dbtools.read_plain_login(paths["plain"]))
+    calls = _no_prompt(monkeypatch)
+    assert manage.gather_credentials("Bearer " + TOKEN, password=False) == ("OLD", TOKEN)
+    assert calls == []
+
+
+def test_manage_password_without_jgi_token_drops_stored_token(monkeypatch):
+    monkeypatch.setattr(manage, "login_check", lambda jgi=True: ("K", "STALE"))
+    calls = _no_prompt(monkeypatch)
+    assert manage.gather_credentials(None, password=True) == ("K", None)
+    assert calls == []
+
+
+def test_manage_password_bare_jgi_token_prompts_for_it(monkeypatch):
+    monkeypatch.setattr(manage, "login_check", lambda jgi=True: ("K", "STALE"))
+    calls = _no_prompt(monkeypatch)
+    assert manage.gather_credentials("", password=True) == ("K", TOKEN)
+    assert calls == [(False, True)]
+
+
+def test_manage_empty_prompted_jgi_token_exits(monkeypatch):
+    _no_prompt(monkeypatch, jgi="")
+    with pytest.raises(SystemExit):
+        manage.gather_credentials("", password=False)
+
+
+@pytest.mark.parametrize("argv", [["--jgi_token"], ["--jgi_token", TOKEN]])
+def test_manage_cli_jgi_token_requires_p_or_s(monkeypatch, argv):
+    monkeypatch.setattr("sys.argv", ["manage", *argv])
+    with pytest.raises(SystemExit) as exit_info:
+        manage.cli()
+    assert exit_info.value.code == 1
+
+
+def test_manage_cli_store_warns_jgi_timeout(monkeypatch, caplog):
+    stored = {}
+    monkeypatch.setattr(manage, "gather_credentials", lambda tok, pw: ("K", TOKEN))
+    monkeypatch.setattr(manage, "store_login", lambda n, j: stored.update(n=n, j=j))
+    monkeypatch.setattr(manage, "setup_logging", lambda **k: None)
+    monkeypatch.setattr("sys.argv", ["manage", "-s", "--jgi_token", TOKEN])
+    with caplog.at_level("WARNING"), pytest.raises(SystemExit):
+        manage.cli()
+    assert stored == {"n": "K", "j": TOKEN}
+    assert "time out" in caplog.text
+
+
+def test_manage_cli_store_no_jgi_no_timeout_warning(monkeypatch, caplog):
+    monkeypatch.setattr(manage, "gather_credentials", lambda tok, pw: ("K", None))
+    monkeypatch.setattr(manage, "store_login", lambda n, j: None)
+    monkeypatch.setattr(manage, "setup_logging", lambda **k: None)
+    monkeypatch.setattr("sys.argv", ["manage", "-s"])
+    with caplog.at_level("WARNING"), pytest.raises(SystemExit):
+        manage.cli()
+    assert "time out" not in caplog.text
+
+
+# --- mtdb update: a store without a JGI token no longer drops MycoCosm ---
+
+import mycotools.mtdb.update as update
+
+
+def test_gather_login_prompts_when_store_lacks_jgi(monkeypatch):
+    monkeypatch.setattr(update, "login_check", lambda jgi=True: ("K", ""))
+    monkeypatch.setattr(update, "get_login", lambda ncbi, jgi: (None, TOKEN))
+    monkeypatch.setattr(update.sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    checked = []
+    monkeypatch.setattr(update, "validate_jgi_token", lambda t, **k: checked.append(t))
+    assert update.gather_login(True) == ("K", TOKEN)
+    # validated at login, not hours later at the MycoCosm download step
+    assert checked == [TOKEN]
+
+
+def test_gather_login_exits_without_jgi_token_noninteractive(monkeypatch):
+    monkeypatch.setattr(update, "login_check", lambda jgi=True: ("K", ""))
+    monkeypatch.setattr(update.sys, "stdin", io.StringIO(""))
+    with pytest.raises(SystemExit) as exit_info:
+        update.gather_login(True)
+    assert exit_info.value.code == 100
+
+
+def test_gather_login_ncbi_only_ignores_missing_jgi(monkeypatch):
+    monkeypatch.setattr(update, "login_check", lambda jgi=True: ("K", ""))
+    assert update.gather_login(False) == ("K", None)

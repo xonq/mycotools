@@ -21,7 +21,7 @@ from mycotools.lib.biotools import (
     gff2_comps,
     gtf_comps,
 )
-from mycotools.lib.dbtools import mtdb, primary_db
+from mycotools.lib.dbtools import UNPUBLISHED, is_published, mtdb, primary_db
 from mycotools.utils.gtf2gff3 import main as gtf2gff3
 from mycotools.utils.cur_gff3 import main as cur_gff3
 from mycotools.utils.gff2gff3 import main as gff2gff3
@@ -53,7 +53,7 @@ def acq_forbid_omes(file_path):
     if not Path(file_path).is_file():
         return set()
     with open(file_path, "r") as raw:
-        relics = set([x.rstrip() for x in raw])
+        relics = set([x.strip() for x in raw if x.strip()])
     return relics
 
 
@@ -244,21 +244,22 @@ def read_predb(predb_path, spacer="\t"):
             del predb["gff3_path"]
         else:
             raise KeyError
-    try:
-        if "restriction" not in predb and "useRestriction (yes/no)" in predb:
-            predb["restriction"] = predb["useRestriction (yes/no)"]
-            del predb["useRestriction (yes/no)"]
-        if any(
-            x.lower() not in {"y", "n", "yes", "no", "", "true", "false"}
-            for x in predb["restriction"]
-        ):
-            logger.error(spacer + "useRestriction entries must be in {y, n, yes, no}")
-            sys.exit(4)
-    except KeyError:
-        if not "restriction" in predb and "published" not in predb:
+    # `predb` is a defaultdict, so missing columns must be checked explicitly:
+    # indexing one would silently create it empty
+    if "restriction" not in predb and "useRestriction (yes/no)" in predb:
+        predb["restriction"] = predb["useRestriction (yes/no)"]
+        del predb["useRestriction (yes/no)"]
+    if "restriction" not in predb:
+        if "published" not in predb:
             raise KeyError("restriction/published columns required")
-        elif "published" in predb and "restriction" not in predb:
-            predb["restriction"] = [bool(x) for x in predb["published"]]
+        # no restriction column: `published` alone decides (blank restriction)
+        predb["restriction"] = ["" for x in predb["published"]]
+    if any(
+        x.lower() not in {"y", "n", "yes", "no", "", "true", "false"}
+        for x in predb["restriction"]
+    ):
+        logger.error(spacer + "useRestriction entries must be in {y, n, yes, no}")
+        sys.exit(4)
 
     if any(x.lower() not in {"jgi", "ncbi", "new"} for x in predb["source"]):
         logger.info(
@@ -271,19 +272,24 @@ def read_predb(predb_path, spacer="\t"):
         logger.error(spacer + "genomeSource entries must be in {jgi, ncbi, new}")
         sys.exit(5)
 
+    # add a blank entry for each missing column from the entire predb up front,
+    # so optional columns (e.g. species) can be read for every row
     missing_from_predb = list(set(predb_headers).difference(set(predb.keys())))
+    for missing_header in missing_from_predb:
+        predb[missing_header] = ["" for x in predb["assemblyPath"]]
     for i, path in enumerate(predb["assemblyPath"]):
         predb["assemblyPath"][i] = format_path(predb["assemblyPath"][i])
         predb["gffPath"][i] = format_path(predb["gffPath"][i])
-        if predb["restriction"][i].lower() in {"y", "yes", "true"}:
+        # restriction becomes True (yes), False (no), or None (blank: unstated)
+        restriction = str(predb["restriction"][i]).strip().lower()
+        if restriction in {"y", "yes", "true"}:
             predb["restriction"][i] = True
-        elif predb["restriction"][i].lower() in {"n", "no", "false"}:
-            predb["restriction"][i] = ""
+        elif restriction in {"n", "no", "false"}:
+            predb["restriction"][i] = False
+        else:
+            predb["restriction"][i] = None
         if not predb["species"][i]:
             predb["species"][i] = "sp."
-        # add a blank entry for each missing column from the entire predb
-        for missing_header in missing_from_predb:
-            predb[missing_header].append("")
 
     return dict(predb)
 
@@ -293,6 +299,38 @@ def sub_disallowed(data, disallowed=r"""[^\w\d]"""):
         return re.sub(disallowed, "", data)
     else:
         return data
+
+
+_DATED_VERSION = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})(?:[ T]\d{2}:?\d{2}:?\d{2})?$")
+
+
+def normalize_version(version):
+    """The MTDB `version` field. A dated (NCBI) version becomes YYYYMMDD, the
+    format ncbi2db parses; a numbered (MycoCosm) version keeps its decimal
+    point so it compares numerically in jgi2db (1.0 must not become 10)"""
+    if not version:
+        return version
+    if hasattr(version, "strftime"):
+        return version.strftime("%Y%m%d")
+    version = str(version).strip()
+    dated = _DATED_VERSION.match(version)
+    if dated:
+        return "".join(dated.groups())
+    return re.sub(r"[^\w.]", "", version)
+
+
+def _published_value(published, restriction):
+    """The `published` field for a predb row. An explicit use restriction
+    always wins (`0`); otherwise a citation/date/1 in `published` is kept. A
+    genome explicitly marked unrestricted without a citation is published (1);
+    one with neither a restriction nor a citation is treated as restricted."""
+    if restriction is True:
+        return UNPUBLISHED
+    if is_published(published):
+        return published
+    if restriction is False:
+        return 1
+    return UNPUBLISHED
 
 
 def predb2mtdb(predb):
@@ -314,18 +352,16 @@ def predb2mtdb(predb):
             "genus": sub_disallowed(predb["genus"][i]),
             "species": sub_disallowed(predb["species"][i]),
             "strain": re.sub(r"[^a-zA-Z0-9]", "", predb["strain"][i]),
-            "version": sub_disallowed(predb["version"][i]),
+            "version": normalize_version(predb["version"][i]),
             "biosample": sub_disallowed(predb["biosample"][i]),
             "fna": predb["assemblyPath"][i],
             "gff3": predb["gffPath"][i],
             "source": predb["source"][i],
         }
-        if predb["published"][i]:
-            toAdd["published"] = predb["published"][i]
-        elif "restriction" in predb:
-            toAdd["published"] = not predb["restriction"][i]
-        else:
-            toAdd["published"] = None
+        toAdd["published"] = _published_value(
+            predb["published"][i] if "published" in predb else "",
+            predb["restriction"][i] if "restriction" in predb else None,
+        )
         #        if predb['published'][i]:
         #           toAdd['published'] = predb['published'][i]
         infdb = infdb.append(toAdd)
@@ -344,14 +380,22 @@ def gen_omes(newdb, refdb=None, ome_col="ome", forbidden=set(), spacer="\t"):
     #   elif new_ome_check:
     #      raise ValueError('corrupted pre-database with non-unique omes: '
     #                     + str(new_ome_check))
-    tax_list = list(set(refdb["ome"]).union(forbidden))
+    # omes supplied in the pre-database are claimed too: a generated ome must
+    # not collide with one, and two rows may not claim the same one
+    given_omes = [x for x in newdb["ome"] if x]
+    new_ome_check = [k for k, v in Counter(given_omes).items() if v > 1]
+    if new_ome_check:
+        raise ValueError(
+            "non-unique omes (previous_ome) in pre-database: " + str(new_ome_check)
+        )
+    tax_list = list(set(refdb["ome"]).union(forbidden).union(given_omes))
     tax_count = {}
     for tax in tax_list:
         abb = tax[:6]
-        try:
-            num = int(tax[6:])
-        except ValueError:  # version included in number
-            num = int(re.search(r"(^\d+)", tax[6:])[1])
+        num_search = re.search(r"^(\d+)", tax[6:])  # version may follow number
+        if not num_search:  # blank or malformed; malformed omes error below
+            continue
+        num = int(num_search[1])
         if abb in tax_count:
             if tax_count[abb] < num:
                 tax_count[abb] = num

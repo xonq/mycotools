@@ -12,7 +12,10 @@
 - Basic bash shell navigation knowledge
 - [Setup an NCBI account](https://account.ncbi.nlm.nih.gov/)
 - [Setup a JGI account](https://signon.jgi.doe.gov/signon) and review the
-  use-restricted data [terms and conditions](https://jgi.doe.gov/user-programs/pmo-overview/policies/legacy-data-policies/)
+  use-restricted data [terms and conditions](https://jgi.doe.gov/user-programs/pmo-overview/policies/legacy-data-policies/).
+  JGI downloads authorize with a session token copied from your logged-in JGI
+  session; store it once with `mtdb manage -s --jgi_token` (or `-p` to
+  encrypt it), otherwise you will be prompted for it
 
 <br />
 
@@ -79,7 +82,7 @@ mkdir jgi_dwnld_202405
 cd jgi_dwnld_202405
 
 # download the assembly and gff of a MycoCosm accession
-jgiDwnld -i Ustbr1 -a -g
+mycotools download jgi -i Ustbr1 -a -g
 ```
 
 This script will output a `predb` file that is ready for assimilating into the
@@ -142,17 +145,17 @@ basic annotation statistics regarding what is in the database.
 cd <PROJECT_DIR>/mycotools_202405
 
 # obtain annotation statistics from the primary MTDB
-annotationStats $(mtdb) > annotation_stats.tsv
+mycotools stats annotation $(mtdb) > annotation_stats.tsv
 ```
 
 Now you can open that `.tsv` file in whatever spreadsheet software/command-line
 text editor you prefer. We can also run a similar analysis for the assemblies:
 
 ```bash
-assemblyStats $(mtdb) > assembly_stats.tsv
+mycotools stats assembly $(mtdb) > assembly_stats.tsv
 ```
 
-Both `annotationStats` and `assemblyStats` can be ran referencing a single
+Both `mycotools stats annotation` and `mycotools stats assembly` can be ran referencing a single
 genome `.gff3` or `.fna` respectively IF they have been curated into an MTDB.
 
 <br />
@@ -164,7 +167,7 @@ useful for phylogenetic reconstruction because SCO evolution is assumed to be
 congruent with the evolution of the species. A robust automated method of 
 SCO determination is OrthoFinder,
 but we can more swiftly circumscribe homology groups and identify putative SCOs
-using a faster algorithm, `MMseqs cluster`, implemented in `db2hgs` of the
+using a faster algorithm, `MMseqs cluster`, implemented in `mycotools cluster db` of the
 Mycotools suite. Let's run a phylogenetic analysis on a subset of our genomes.
 
 ```bash
@@ -174,7 +177,7 @@ mtdb e -l Puccinia >> tree.mtdb
 mtdb e -l Trichoderma >> tree.mtdb
 mtdb e -l Psilocybe >> tree.mtdb
 
-db2hgs -d tree.mtdb
+mycotools cluster db -d tree.mtdb
 ```
 
 <br />
@@ -201,7 +204,7 @@ for i in $(ls cluster_db_<YYYYmmdd>/single_copy_genes/ | head -3)
 done
 
 # run the tree building pipeline
-fa2tree -i sco_202405/ --partition
+mycotools phylo tree -i sco_202405/ --partition
 ```
 
 When complete, we will open the `concatenated.nex.contree` file in the
@@ -213,7 +216,7 @@ probably want to see the actual genus, species, and strain names, right?! Let's
 convert the phylogenomic tree from genome code tips to full names:
 
 ```bash
-ome2name phylo_tree_<YYYYmmdd>/concatenated.nex.contree o \
+mycotools rename phylo_tree_<YYYYmmdd>/concatenated.nex.contree o \
   > phylo_tree_<YYYYmmdd>/full_name.newick
 ```
 
@@ -238,12 +241,12 @@ protein sequence using a handy command, `mtdb accession fa`.
 mtdb accession fa -a ustbro1_1795 > ustbro1_1795.faa
 
 # run a blast search on this gene against the primary MTDB
-db2search -a blastp -q ustbro1_1795.faa -e 2
+mycotools homology db -a blastp -q ustbro1_1795.faa -e 2
 ```
 
 With the BLAST results in hand, we can now build a phylogeny of the outputted
 `.fasta` file of homologs. First, we will move the phylogenomic analysis to a
-different directory so `fa2tree` doesn't output to the same place because the
+different directory so `mycotools phylo tree` doesn't output to the same place because the
 date is the same. This time we will use FastTree to expedite tree
 building at the cost of some quality:
 
@@ -252,7 +255,7 @@ building at the cost of some quality:
 mv phylo_tree_<YYYYmmdd> phylogenomic_<YYYYmmdd>/
 
 # run the single gene phylo
-fa2tree -i homology_db_<YYYYmmdd>/fastas/ustbro1_1795.search.fa -f
+mycotools phylo tree -i homology_db_<YYYYmmdd>/fastas/ustbro1_1795.search.fa -f
 ```
 
 Now, we can view this tree in FigTree.
@@ -279,11 +282,11 @@ locus, then inputting it into the CRAP pipeline:
 mtdb accession locus -a ustbro1_1795 -p 1 > nitrate_cluster.txt
 
 # run the CRAP analysis
-crap -q nitrate_cluster.txt -s blastp
+mycotools phylo crap -q nitrate_cluster.txt -s blastp
 ```
 
 Once complete, we will see `.svg` files in the output directory,
-`crap_<YYYYmmdd>` that contain phylogenies of the nitrate assimilation genes,
+`phylo_crap_<YYYYmmdd>` that contain phylogenies of the nitrate assimilation genes,
 with synteny diagrams of the individual genes extracted applied to each tip.
 
 <br />
@@ -297,7 +300,7 @@ general way for resuming Mycotools scripts.
 
 ```bash
 # rerun a Mycotools command referencing a previous output directory
-crap -q nitrate_cluster.txt -s blastp --loci -o crap_<YYYYmmdd>
+mycotools phylo crap -q nitrate_cluster.txt -s blastp --loci -o phylo_crap_<YYYYmmdd>
 ```
 
 There should now be a subdirectory, `loci/`, that contains the most similar
@@ -311,7 +314,7 @@ mkdir clinker_<YYYYmmdd>
 Then generate GenBanks of each locus file using some basic BASH scripting:
 
 ```bash
-for i in crap_<YYYYmmdd>/loci/*txt; do o=$(basename ${i} .txt); mtdb accession gbk -i ${i}
+for i in phylo_crap_<YYYYmmdd>/loci/*txt; do o=$(basename ${i} .txt); mtdb accession gbk -i ${i}
 > clinker_<YYYYmmdd>/${o}.gbk; done
 ```
 
@@ -340,21 +343,21 @@ cd orthofinder_<YYYYmmdd>/
 
 # extract the proteomes you need for an analysis, referencing a MycotoolsDB we
 # extracted previously
-db2files -p -d ../tree.mtdb
+mtdb files -p -d ../tree.mtdb
 ```
 
 This will generate a folder of proteome fastas, `faa/`, that we can now
 reference. Note this folder contains "symlinked" files, which are essentially
 empty links to the original file. Therefore, editing these files will edit the
 initial files in the database. If you want to make hard copies of the files,
-append the `--hard` flag to the `db2files` command.
+append the `--hard` flag to the `mtdb files` command.
 
 ```bash
 orthofinder -f faa/
 ```
 
 If your dataset is small enough then I recommend implementing
-OrthoFinder over `db2hgs`
+OrthoFinder over `mycotools cluster db`
 
 <br /><br /><br />
 

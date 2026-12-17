@@ -35,11 +35,14 @@ from mycotools.lib.dbtools import (
     db2df,
     df2db,
     gather_taxonomy,
+    get_login,
     primary_db,
     login_check,
     log_editor,
     mtdb,
     mtdb_initialize,
+    read_restricted,
+    restricted_key,
 )
 from mycotools.lib.kontools import (
     intro,
@@ -62,7 +65,7 @@ from mycotools.download.ncbi import (
     compile_organism_names,
     main as ncbiDwnld,
 )
-from mycotools.download.jgi import main as jgiDwnld
+from mycotools.download.jgi import main as jgiDwnld, validate_jgi_token
 from mycotools.utils.ncbi2db import main as ncbi2db
 from mycotools.utils.jgi2db import main as jgi2db
 from mycotools.mtdb.predb import main as predb2mtdb
@@ -106,14 +109,13 @@ def validate_t_and_c(config, discrepancy=False):
 
     # if there is a configuration json, just query that
     if config and not discrepancy:
-        try:
-            if config["nonpublished"].lower() in {"yes", "y"}:
-                nonpublished = "yes"
-            else:
-                nonpublished = False  # weird situation for prokaryotes, how to
-                # handle?
-        except AttributeError:
-            nonpublished = False
+        # the persisted value is "yes" once accepted, but a bool (True for
+        # non-fungal kingdoms) may also be stored
+        if str(config.get("nonpublished")).lower() in {"yes", "y", "true"}:
+            nonpublished = "yes"
+        else:
+            nonpublished = False  # weird situation for prokaryotes, how to
+            # handle?
 
     # if there isnt a configuration, alert the user to use-restriction policies
     else:
@@ -149,14 +151,12 @@ def validate_t_and_c(config, discrepancy=False):
 
 def gen_config(
     branch="fungi",
-    forbidden="",
     nonpublished=False,
     jgi=False,
     rank2lineages={},
 ):
 
     config = {
-        "forbidden": forbidden,
         "branch": branch,
         "nonpublished": nonpublished,
         "jgi": jgi,
@@ -184,6 +184,9 @@ def load_config(mycodb_root=None):
     config = read_json(config_path)
     # LEGACY installs predate lineage constraints
     config.setdefault("lineage_constraints", {})
+    # LEGACY: an unused pointer to a nonexistent ledger (relics are kept in
+    # log/relics.txt)
+    config.pop("forbidden", None)
     return config
 
 
@@ -233,12 +236,13 @@ def init_db(init_dir, date, kingdom, nonpublished, jgi, rank2lineages):
     else:
         config = gen_config(
             branch=kingdom,
-            forbidden="$MYCODB/log/forbidden.tsv",
             nonpublished=nonpublished,
             jgi=jgi,
             rank2lineages=rank2lineages,
         )
-        config["nonpublished"] = parse_nonpublished(kingdom, nonpublished, config)
+        # a fresh configuration has not accepted the use-restriction terms yet,
+        # so the --nonpublished flag it carries must not stand in for acceptance
+        config["nonpublished"] = parse_nonpublished(kingdom, nonpublished, None)
 
     output = prep_output(init_dir, cd=True)
     if not output.endswith("/"):
@@ -255,11 +259,17 @@ def init_db(init_dir, date, kingdom, nonpublished, jgi, rank2lineages):
         }
     )
 
-    new_db_path = output + "mtdb/" + mtdb_sql.PRIMARY_DB_NAME
-    if not Path(new_db_path).is_file():
-        mtdb().to_sql(new_db_path)
-
-    new_init_db = db2df(mtdb())  # initialize a new database
+    # a root that already holds genomes (an initialization rerun after it
+    # completed) continues from them like an update; starting empty would
+    # reacquire everything under new ome codes and replace the primary.
+    # primary_db() also finds a legacy flat primary, which an empty mtdb.db
+    # would otherwise shadow
+    existing = primary_db(verbose=False)
+    if existing and Path(existing).is_file():
+        new_init_db = db2df(existing)
+    else:
+        mtdb().to_sql(output + "mtdb/" + mtdb_sql.PRIMARY_DB_NAME)
+        new_init_db = db2df(mtdb())  # initialize a new database
     write_json(config, config_path, indent=1)
 
     return new_init_db, f"{output}log/{date}/", config
@@ -292,6 +302,32 @@ def write_forbid_omes(omes, file_path):
     new_relics = set(_read_ledger(file_path)).union(set(omes))
     with atomic_write(file_path) as out:
         out.write("\n".join([str(x) for x in sorted(new_relics)]))
+
+
+def load_restrictions(log_dir=None):
+    """Return `{source: {normalized accession}}` for the genomes barred by
+    `mtdb manage -r`. These are kept apart from the failure ledger, so they hold
+    whether or not `--failed` resets it, and whatever their stated reason."""
+    if log_dir is None:
+        log_dir = format_path("$MYCODB/../log/", force_dir=True)
+    barred = {"ncbi": set(), "jgi": set()}
+    for acc, info in read_restricted(log_dir).items():
+        if info["source"] in barred:
+            barred[info["source"]].add(restricted_key(acc, info["source"]))
+    return barred
+
+
+def drop_restricted(df, col, source, barred):
+    """Remove the rows of `df` whose `col` accession is restricted for
+    `source` (see `load_restrictions`)."""
+    if not barred.get(source) or col not in df.columns or not len(df):
+        return df
+    keep = [restricted_key(x, source) not in barred[source] for x in df[col]]
+    excluded = len(keep) - sum(keep)
+    if excluded:
+        logger.info(f"\t{excluded} restricted {source} genome(s) excluded")
+        df = df[keep]
+    return df
 
 
 def parse_failed(file_path=None, rerun=False):
@@ -477,12 +513,48 @@ def dwnld_ncbi_metadata(
     eukaryotes, and return a Pandas dataframe"""
 
     ncbi_url = ncbi_url + group + ".txt"
-    if not Path(ncbi_file).is_file():
-        subprocess.call(["curl", ncbi_url, "-o", ncbi_file + ".tmp"])
-        shutil.move(ncbi_file + ".tmp", ncbi_file)
-    ncbi_df = pd.read_csv(ncbi_file, sep="\t")
 
-    return ncbi_df
+    def _read_report(path):
+        # an error page or empty transfer lacks the accession column; reject it
+        # rather than cache it, since the cached file marks the download done
+        df = pd.read_csv(path, sep="\t")
+        if "Assembly Accession" not in df.columns:
+            raise ValueError("not an NCBI genome report")
+        return df
+
+    if Path(ncbi_file).is_file():
+        try:
+            return _read_report(ncbi_file)
+        except (ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
+            logger.warning(f"discarding unusable NCBI genome report: {error}")
+            Path(ncbi_file).unlink()
+
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            time.sleep(3 * 2 ** (attempt - 2))
+        # --fail makes an HTTP error a non-zero exit instead of a saved error
+        # page; a transfer cut off mid-way also exits non-zero
+        exit_code = subprocess.call(
+            ["curl", "--fail", "--location", ncbi_url, "-o", ncbi_file + ".tmp"]
+        )
+        if exit_code:
+            logger.debug(f"NCBI genome report attempt {attempt} failed: {exit_code}")
+            Path(ncbi_file + ".tmp").unlink(missing_ok=True)
+            continue
+        try:
+            ncbi_df = _read_report(ncbi_file + ".tmp")
+        except (ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
+            logger.debug(f"NCBI genome report attempt {attempt} unusable: {error}")
+            Path(ncbi_file + ".tmp").unlink(missing_ok=True)
+            continue
+        shutil.move(ncbi_file + ".tmp", ncbi_file)
+        return ncbi_df
+
+    logger.error(
+        f"NCBI genome report unavailable after {max_attempts} attempts: {ncbi_url}"
+    )
+    sys.exit(25)
 
 
 def dwnld_data_reports(
@@ -673,6 +745,9 @@ def prep_jgi_cols(jgi_df, name_col="name"):
     # fillna first: under pandas>=3 `astype(str)` keeps missing values as NaN
     # (the new `str` dtype) rather than stringifying them to 'nan'
     jgi_df["publication(s)"] = jgi_df["publication(s)"].fillna("").astype(str)
+    # default every row: names without a strain never reach the version parse,
+    # and a NaN version reloads as "" from the cached .jgi.posttax.df
+    jgi_df["version"] = 0.0
     for i, row in jgi_df.iterrows():
         taxa = re.sub(r"[^ a-zA-Z0-9\.]", "", row[name_col]).split()
         jgi_df.at[i, "genus"] = taxa[0].replace(".", "")
@@ -933,6 +1008,20 @@ def prepare_ref_db(ref_db, date):
     return jgi.mtdb2pd(), ncbi.mtdb2pd()
 
 
+def _ome_sort_key(ome):
+    """Numeric sort key for an ome code, so fusgra10 sorts above fusgra9 and
+    fusgra1.1 above fusgra1"""
+    nums = re.search(r"(\d+)(?:\.(\d+))?$", ome)
+    if not nums:
+        return (0, 0, ome)
+    return (int(nums[1]), int(nums[2] or 0), ome)
+
+
+def _version_key(version):
+    """Comparable key for a MycoCosm version string (v2.1 > v2.0 > v2)"""
+    return tuple(int(x) for x in re.findall(r"\d+", str(version)))
+
+
 def internal_redundancy_check(db):
     """Check the inputted database for overlapping assembly accessions and
     dereplicate, including those with different versions of the same
@@ -943,11 +1032,11 @@ def internal_redundancy_check(db):
 
     ncbi_accs = defaultdict(list)
     for ome, row in ncbi_db.items():
-        ass_acc = row["assembly_acc"][: row["assembly_acc"].find(".")]
+        ass_acc = row["assembly_acc"].split(".")[0]
         ncbi_accs[ass_acc].append(ome)
     red_ncbi = {k: v for k, v in ncbi_accs.items() if len(v) > 1}
     for ass_acc, omes in red_ncbi.items():
-        omes = sorted(omes, reverse=True)  # large ome number to small
+        omes = sorted(omes, key=_ome_sort_key, reverse=True)  # large ome number to small
         accs = defaultdict(list)
         for ome in omes:
             try:
@@ -974,15 +1063,10 @@ def internal_redundancy_check(db):
         jgi_accs[ass_acc].append(ome)
     red_jgi = {k: v for k, v in jgi_accs.items() if len(v) > 1}
     for ass_acc, omes in red_jgi.items():
-        omes = sorted(omes, reverse=True)
+        omes = sorted(omes, key=_ome_sort_key, reverse=True)
         accs = defaultdict(list)
         for ome in omes:
-            acc_ver = jgi_db[ome]["version"].replace("v", "").replace("V", "")
-            try:
-                ver = int(float(acc_ver))
-            except ValueError:
-                ver = 0
-            accs[ver].append(ome)
+            accs[_version_key(jgi_db[ome]["version"])].append(ome)
         max_ver = max(accs.keys())
         for ver, omes in accs.items():
             if ver != max_ver:
@@ -1002,6 +1086,29 @@ def read_prev_tax(tax_path):
         data = line.split("\t")
         tax_dicts[data[0]] = json.loads(data[1])
     return tax_dicts
+
+
+def has_rows(db):
+    """Whether an MTDB (or None) holds any genomes. An empty unindexed MTDB is
+    still a non-empty dict - its column keys map to empty lists - so it cannot
+    be tested for content by truthiness"""
+    if db is None:
+        return False
+    if getattr(db, "index", None):
+        return bool(len(db))
+    return bool(len(db.get("ome", [])))
+
+
+def combine_updates(jgi_mtdb, ncbi_mtdb):
+    """Combine the per-source update MTDBs into one unindexed MTDB, or return
+    None when neither acquired anything"""
+    combined = {}
+    for update in (jgi_mtdb, ncbi_mtdb):
+        if has_rows(update):
+            combined.update(update.set_index("ome"))
+    if not combined:
+        return None
+    return mtdb(combined, index="ome").reset_index()
 
 
 def ref_update(
@@ -1029,6 +1136,9 @@ def ref_update(
     mk_wrk_dirs(update_path)
 
     jgi_df, ncbi_df = prepare_ref_db(ref_db, date)
+    barred = load_restrictions()
+    jgi_df = drop_restricted(jgi_df, "assembly_acc", "jgi", barred)
+    ncbi_df = drop_restricted(ncbi_df, "assembly_acc", "ncbi", barred)
 
     # run JGI
     if jgi_token and len(jgi_df) > 0:
@@ -1048,7 +1158,6 @@ def ref_update(
             )
             jgi_predb = post_jgi_df.rename(
                 columns={
-                    "published(s)": "published",
                     "fna_path": "assemblyPath",
                     "gff3_path": "gffPath",
                 }
@@ -1103,6 +1212,11 @@ def ref_update(
             jgi_mtdb = mtdb(jgi_predb_path)
 
     else:
+        if len(jgi_df) > 0:
+            logger.warning(
+                f"{len(jgi_df)} MycoCosm reference entries skipped: MycoCosm "
+                "requires a JGI token and --mycocosm"
+            )
         jgi_mtdb = mtdb()
     new_db = jgi_mtdb.mtdb2pd()
 
@@ -1182,15 +1296,8 @@ def ref_update(
     else:
         rank = "superkingdom"
 
-    if jgi_mtdb and ncbi_mtdb:
-        update_mtdb = mtdb(
-            {**jgi_mtdb.set_index(), **ncbi_mtdb.set_index()}, index="ome"
-        )
-    elif ncbi_mtdb:
-        update_mtdb = ncbi_mtdb
-    elif jgi_mtdb:
-        update_mtdb = jgi_mtdb
-    else:
+    update_mtdb = combine_updates(jgi_mtdb, ncbi_mtdb)
+    if update_mtdb is None:
         logger.info("No updates")
         sys.exit(0)
 
@@ -1206,10 +1313,7 @@ def ref_update(
             tax_dicts=tax_dicts,
         )
         genus_dicts = new_mtdb.assimilate_tax(tax_dicts)
-
-        for ome, row in update_mtdb.items():
-            if row["genus"] in genus_dicts:
-                row["taxonomy"] = genus_dicts[row["genus"]]
+        update_mtdb.assimilate_tax(genus_dicts)
 
     return new_mtdb, update_mtdb
 
@@ -1276,6 +1380,10 @@ def taxonomy_update(
 ):
     """Reset the taxonomy for the entire database and overwrite the previous
     tax path data to accomodate new taxonomy"""
+    # the primary is loaded as a DataFrame; assimilate_tax and write_primary
+    # need an (unindexed) MTDB
+    if isinstance(db, pd.DataFrame):
+        db = mtdb({x: list(db[x]) for x in mtdb.columns})
     db = db.reset_index()
     db["taxonomy"] = [{} for x in db["taxonomy"]]
     tax_path = f"{update_path}../taxonomy.tsv"
@@ -1313,6 +1421,9 @@ def rogue_update(
     # initialize update
     logger.info("Initializing run")
     mk_wrk_dirs(update_path)
+    # read (and migrate) the restrictions before parse_failed: `--failed` resets
+    # failed.tsv, where an older `mtdb manage -r` logged them
+    barred = load_restrictions()
     prev_failed = parse_failed(
         rerun=rerun, file_path=format_path("$MYCODB/../log/failed.tsv")
     )
@@ -1350,7 +1461,11 @@ def rogue_update(
             )
             ncbi_df.to_csv(lineage_path, sep="\t", index=None)
         else:
-            ncbi_df = pd.read_csv(lineage_path, sep="\t")
+            # keep_default_na: blank strains must stay "" rather than NaN, as the
+            # overlap check string-processes them
+            ncbi_df = pd.read_csv(
+                lineage_path, sep="\t", dtype=str, keep_default_na=False
+            )
             ncbi_df["version"] = pd.to_datetime(ncbi_df["version"])
 
     old_len = len(db["ome"])
@@ -1379,7 +1494,7 @@ def rogue_update(
                 )
                 jgi_df.to_csv(lineage_path, sep="\t", index=None)
             else:
-                jgi_df = pd.read_csv(lineage_path, sep="\t")
+                jgi_df = pd.read_csv(lineage_path, sep="\t", keep_default_na=False)
 
         logger.info("Searching NCBI for MycoCosm overlap")
         jgi_ncbi_overlap_file = f"{update_path}/redundant_ncbi.tsv"
@@ -1389,6 +1504,19 @@ def rogue_update(
             with open(jgi_ncbi_overlap_file, "r") as raw:
                 todel_i = [x.rstrip() for x in raw]
             ncbi_df, ncbi_jgi_overlap = exec_rm_overlap(ncbi_df, todel_i)
+            # jgi2biosample is not persisted: rebuild it from the overlapping
+            # NCBI rows so resumed runs still carry JGI biosamples
+            acc2biosample = dict(
+                zip(
+                    ncbi_jgi_overlap["assembly_acc"],
+                    ncbi_jgi_overlap["BioSample Accession"],
+                )
+            )
+            jgi2biosample = {
+                portal: acc2biosample[acc]
+                for portal, acc in jgi2ncbi.items()
+                if acc in acc2biosample
+            }
         else:
             true_ncbi = parse_true_ncbi(update_path + "../supported_ncbi.tsv")
             ncbi_df, jgi2ncbi, jgi2biosample, true_ncbi, ncbi_jgi_overlap, todel_i = (
@@ -1400,12 +1528,17 @@ def rogue_update(
                 out.write("\n".join([x for x in todel_i]))
             add_true_ncbi(true_ncbi, update_path + "../supported_ncbi.tsv")
             add_jgi2ncbi(jgi2ncbi, update_path + "../jgi2ncbi.tsv")
-            for i, row in jgi_df.iterrows():
-                if (
-                    row["portal"].lower() in jgi2ncbi
-                    and row["portal"].lower() in jgi2biosample
-                ):
-                    jgi_df.at[i, "biosample"] = jgi2biosample[row["portal"].lower()]
+        for i, row in jgi_df.iterrows():
+            if (
+                row["portal"].lower() in jgi2ncbi
+                and row["portal"].lower() in jgi2biosample
+            ):
+                jgi_df.at[i, "biosample"] = jgi2biosample[row["portal"].lower()]
+
+        # restricted portals are dropped after the overlap search, so their NCBI
+        # copies are still recognized as MycoCosm data, and before the restore
+        # below, so those copies are not downloaded in their place
+        jgi_df = drop_restricted(jgi_df, "portal", "jgi", barred)
 
         logger.info("Downloading MycoCosm data")
         jgi_predb_path = update_path + date + ".jgi.predb2.mtdb"
@@ -1423,11 +1556,23 @@ def rogue_update(
             restore_wait=tape_wait,
         )  # download JGI files and ready predb
 
-        # get ncbi hits that hit jgi runs which did not yield data - genomes
-        # awaiting a JGI tape restore included, so NCBI covers them until the
-        # next run retrieves the MycoCosm copy
+        # restore the NCBI copy of every overlapping MycoCosm portal that did not
+        # yield JGI data and is not already a JGI genome in the database -
+        # failed downloads, genomes awaiting a JGI tape restore, and portals
+        # jgi2db filtered before download (unpublished, previously failed) - so
+        # NCBI covers them until a later run retrieves the MycoCosm copy.
+        # jgi2ncbi keys are lowercase; portals keep MycoCosm's case
+        jgi_have = set()
+        if "assembly_acc" in jgi_predb.columns:
+            jgi_have.update(str(x).lower() for x in jgi_predb["assembly_acc"])
+        if db is not None and len(db) > 0:
+            jgi_have.update(
+                str(x).lower() for x in db.loc[db["source"] == "jgi", "assembly_acc"]
+            )
         failed_ncbi2jgi = {
-            jgi2ncbi[f[0]]: f[0] for f in jgi_failed + jgi_deferred if f[0] in jgi2ncbi
+            jgi2ncbi[portal.lower()]: portal
+            for portal in jgi_df["portal"]
+            if portal.lower() in jgi2ncbi and portal.lower() not in jgi_have
         }
         ncbi_jgi_overlap = ncbi_jgi_overlap[
             ncbi_jgi_overlap["assembly_acc"].isin(failed_ncbi2jgi)
@@ -1489,6 +1634,7 @@ def rogue_update(
         new_db = db
 
     logger.info("Assimilating NCBI (10 download/second w/API key, 3 w/o)")
+    ncbi_df = drop_restricted(ncbi_df, "assembly_acc", "ncbi", barred)
     new_db["version"] = new_db["version"].astype(str)
     if not Path(update_path + date + ".ncbi.predb").is_file():
         #    if not os.path.isfile(update_path + date + '.ncbi.predb'):
@@ -1518,6 +1664,10 @@ def rogue_update(
         ncbi_predb.to_csv(update_path + date + ".ncbi.predb", sep="\t", index=None)
     else:
         refdbncbi = mtdb(update_path + date + ".ncbi.ref.mtdb")
+        # the reference ncbi2db left behind, not the pre-ncbi2db database:
+        # otherwise the old versions it replaced return beside their updates
+        new_db = db2df(refdbncbi)
+        new_db["version"] = new_db["version"].astype(str)
         ncbi_predb = pd.read_csv(update_path + date + ".ncbi.predb", sep="\t")
 
     logger.info("Curating NCBI data")
@@ -1577,17 +1727,12 @@ def rogue_update(
         output_path=tax_path,
     )
 
-    if jgi_mtdb and ncbi_mtdb:
-        update_mtdb = mtdb(
-            {**jgi_mtdb.set_index(), **ncbi_mtdb.set_index()}, index="ome"
-        )
-    elif ncbi_mtdb:
-        update_mtdb = ncbi_mtdb
-    elif jgi_mtdb:
-        update_mtdb = jgi_mtdb
-    else:
+    update_mtdb = combine_updates(jgi_mtdb, ncbi_mtdb)
+    if update_mtdb is None:
         logger.info("No updates")
         sys.exit(0)
+    # newly acquired genomes; these rows supersede their new_mtdb copies
+    update_mtdb["acquisition_date"] = [date for x in update_mtdb["ome"]]
 
     genus_dicts = new_mtdb.assimilate_tax(tax_dicts)
     update_mtdb.assimilate_tax(genus_dicts)
@@ -1603,20 +1748,25 @@ def rm_raw_data(out_dir):
 
 
 def check_add_mtdb(orig_mtdb, add_mtdb, update_path, overwrite=True):
-    """Check the original MTDB for overlapping omes and curate if necessary"""
+    """Check the original MTDB for overlapping omes and curate if necessary.
+
+    Returns (the curated addition, the original MTDB less any genomes the
+    addition overwrites) - the original must be pruned before it is merged, or
+    an overwritten genome remains beside its replacement."""
     orig_mtdb = orig_mtdb.set_index()
     add_mtdb = add_mtdb.set_index()
-    orig_aa2ome = {v["assembly_acc"]: k for k, v in orig_mtdb.items()}
+    orig_aa2ome = {v["assembly_acc"]: k for k, v in orig_mtdb.items() if v["assembly_acc"]}
 
     #    failed_aas = []
-    overwrite_omes = []
-    for assembly_acc, row in add_mtdb.items():
-        if assembly_acc in orig_aa2ome:
+    overwrite_omes = set()
+    # set_index() keys by ome; overlap is judged on the assembly accession
+    for ome, row in add_mtdb.items():
+        if row["assembly_acc"] in orig_aa2ome:
             #           failed_aas.append(assembly_acc)
             if overwrite:
-                overwrite_omes.append(orig_aa2ome[assembly_acc])
+                overwrite_omes.add(orig_aa2ome[row["assembly_acc"]])
             else:
-                overwrite_omes.append(row["ome"])
+                overwrite_omes.add(ome)
 
     #    if failed_aas:
     if overwrite:
@@ -1705,9 +1855,9 @@ def check_add_mtdb(orig_mtdb, add_mtdb, update_path, overwrite=True):
         # assembly accessions must be unique
         new_ome_mtdb = new_ome_mtdb.reset_index()
 
-        return new_ome_mtdb
+        return new_ome_mtdb, orig_mtdb.reset_index()
     else:
-        return add_mtdb.reset_index()
+        return add_mtdb.reset_index(), orig_mtdb.reset_index()
 
 
 def db2primary(add_mtdb, refDB, save=False, combined=False):
@@ -1737,18 +1887,15 @@ def db2primary(add_mtdb, refDB, save=False, combined=False):
             update_ome = base_ome2update_ome[base_ome]
             updates[update_ome] = ome
             del refDB[update_ome]
-        if Path(add_mtdb["gff3"][i]).is_file():
-            move_ns(add_mtdb["gff3"][i], format_path("$MYCOGFF3/" + ome + ".gff3"))
-        elif not Path(format_path("$MYCOGFF3/" + ome + ".gff3")).is_file():
-            raise FileNotFoundError(f"{ome} missing gff3 for unknown reason")
-        if Path(add_mtdb["fna"][i]).is_file():
-            move_ns(add_mtdb["fna"][i], format_path("$MYCOFNA/" + ome + ".fna"))
-        elif not Path(format_path("$MYCOFNA/" + ome + ".fna")).is_file():
-            raise FileNotFoundError(f"{ome} missing fna for unknown reason")
-        if Path(add_mtdb["faa"][i]).is_file():
-            move_ns(add_mtdb["faa"][i], format_path("$MYCOFAA/" + ome + ".faa"))
-        elif not Path(format_path("$MYCOFAA/" + ome + ".faa")).is_file():
-            raise FileNotFoundError(f"{ome} missing faa for unknown reason")
+        for col, var in (("gff3", "MYCOGFF3"), ("fna", "MYCOFNA"), ("faa", "MYCOFAA")):
+            src = add_mtdb[col][i]
+            dest = format_path(f"${var}/{ome}.{col}")
+            # a genome already in place (e.g. an addition that lists existing
+            # genomes) must not be moved/copied onto itself
+            if Path(src).is_file() and os.path.realpath(src) != os.path.realpath(dest):
+                move_ns(src, dest)
+            elif not Path(dest).is_file():
+                raise FileNotFoundError(f"{ome} missing {col} for unknown reason")
         add_mtdb["gff3"][i] = os.environ["MYCOGFF3"] + ome + ".gff3"
         add_mtdb["fna"][i] = os.environ["MYCOFNA"] + ome + ".fna"
         add_mtdb["faa"][i] = os.environ["MYCOFAA"] + ome + ".faa"
@@ -1856,7 +2003,24 @@ def gather_login(mycocosm, jgi_token=None):
     if not want_jgi:
         return ncbi_api, None
 
-    return ncbi_api, jgi_token or stored_token
+    # the credential store only holds a JGI token when one was explicitly
+    # stored (`mtdb manage -p/-s --jgi_token`), so fall back to a prompt rather
+    # than silently dropping MycoCosm, and stop early without a token rather
+    # than failing hours into the update
+    jgi_token = jgi_token or stored_token
+    if not jgi_token and sys.stdin.isatty():
+        jgi_token = get_login(ncbi=False, jgi=True)[1]
+    if not jgi_token:
+        logger.error(
+            "MycoCosm requires a JGI session token: pass --jgi_token or store "
+            "one via `mtdb manage -s --jgi_token`"
+        )
+        sys.exit(100)
+    # validate now: the MycoCosm downloads come hours into the update, after
+    # the table, lineage, and NCBI overlap steps an expired token would waste
+    logger.info("Validating the JGI session token")
+    validate_jgi_token(jgi_token, spacer="")
+    return ncbi_api, jgi_token
 
 
 def set_kingdom_options(config, jgi_token): 
@@ -1889,6 +2053,11 @@ def set_kingdom_options(config, jgi_token):
 
 def prep_predb_opts(predb, orig_db, update_path, cpus, rerun_failed):
     add_predb = read_predb(predb)
+    # gen_omes looks references up by assembly accession, which needs an MTDB:
+    # indexing a DataFrame by an accession reads it as a column name. This only
+    # bites once `--init` resumes a populated root, as orig_db is then nonempty
+    if isinstance(orig_db, pd.DataFrame):
+        orig_db = mtdb.pd2mtdb(orig_db)
     add_mtdb, init_failed = predb2mtdb(
         add_predb, orig_db, update_path, cpus=cpus, remove=False, spacer="\t\t"
     )
@@ -1900,7 +2069,7 @@ def prep_predb_opts(predb, orig_db, update_path, cpus, rerun_failed):
     return add_mtdb
 
 
-def add2mtdb(add_mtdb, date, ncbi_api, taxon, rank):
+def add2mtdb(add_mtdb, date, ncbi_api, taxon, rank, overwrite=True):
     # we need full Paths for an add_mtdb
     gff_fail, fna_fail, faa_fail = False, False, False
     if not all(Path(format_path(x)).is_file() for x in add_mtdb.reset_index()["gff3"]):
@@ -1949,7 +2118,9 @@ def add2mtdb(add_mtdb, date, ncbi_api, taxon, rank):
         output_path=tax_path,
     )
     genus_dicts = add_mtdb.assimilate_tax(tax_dicts)
-    add_mtdb = check_add_mtdb(orig_mtdb, add_mtdb, update_path)
+    add_mtdb, orig_mtdb = check_add_mtdb(
+        orig_mtdb, add_mtdb, update_path, overwrite=overwrite
+    )
 
     write_forbid_omes(set(add_mtdb["ome"]), format_path("$MYCODB/../log/relics.txt"))
 
@@ -2038,7 +2209,7 @@ def main():
     )
     conf_args.add_argument(
         "--mycocosm",
-        help="[FUNGI, -i]: Include MycoCosm; DEFAULT: NCBI only",
+        help="[FUNGI, -i]: Include MycoCosm; WARNING: JGI requires ongoing access token updates. DEFAULT: NCBI only",
         action="store_true",
     )
     conf_args.add_argument(
@@ -2050,14 +2221,13 @@ def main():
         help="[-i, -l]: Rank(s) that positionally " + "correspond to -l",
     )
     conf_args.add_argument("--failed", action="store_true", help="Rerun/ignore failed")
-    conf_args.add_argument("--forbidden", action="store_true", help="Rerun forbidden")
 
     run_args = parser.add_argument_group("Runtime")
     run_args.add_argument(
         "--jgi_token",
         help="JGI Data Portal session token (with or without its `Bearer ` "
         + "prefix), required for MycoCosm; DEFAULT: the token stored via "
-        + "`mtdb manage --store`",
+        + "`mtdb manage -s --jgi_token`",
     )
     run_args.add_argument("--resume", type=int, help="Resume previous date (YYYYmmdd)")
     run_args.add_argument(
@@ -2083,11 +2253,18 @@ def main():
     run_args.add_argument(
         "--tape_wait",
         type=int,
-        default=None,
+        default=360,
         help="[FUNGI]: Maximum minutes to wait for a MycoCosm genome's tape "
-        + "restore before deferring it to a later run; DEFAULT: wait indefinitely",
+        + "restore before deferring it to a later run; a negative value waits "
+        + "indefinitely; DEFAULT: 360 minutes (6 hours)",
     )
-    run_args.add_argument("-c", "--cpu", type=int, default=1)
+    run_args.add_argument(
+        "-c",
+        "--cpu",
+        type=int,
+        default=os.cpu_count() or 1,
+        help="CPUs for parallel genome curation; DEFAULT: all",
+    )
     run_args.add_argument(
         "-v",
         "--verbose",
@@ -2096,6 +2273,9 @@ def main():
     )
     args = parser.parse_args()
     setup_logging(verbose=getattr(args, "verbose", False))
+    # a negative --tape_wait requests the indefinite wait (None downstream)
+    if args.tape_wait is not None and args.tape_wait < 0:
+        args.tape_wait = None
 
     # reject bad invocations before the dependency check, banner, or login
     try:
@@ -2115,7 +2295,6 @@ def main():
         "Include Restricted": bool(args.nonpublished),
         "Resume": args.resume,
         "Retry failed": args.failed,
-        "Retry forbidden": args.forbidden,
         "Save raw data": args.save,
         "Genome chunk": args.chunk,
         "Report chunk": args.report_chunk,
@@ -2136,12 +2315,21 @@ def run_update(args, kingdom, rank2lineages):
     """Execute a validated `mtdb update` invocation; returns the exit status."""
     if args.init:
         config = None
+        branch = kingdom
         want_jgi = bool(args.mycocosm)
     else:
         # MycoCosm is opted into at initialization and persisted in the config
         config = load_config()
+        branch = config.get("branch", "fungi")
         want_jgi = bool(config.get("jgi"))
-    ncbi_api, jgi_token = gather_login(want_jgi, args.jgi_token)
+    jgi_arg = args.jgi_token
+    # MycoCosm is fungal: other kingdoms discard the token in
+    # set_kingdom_options, so do not demand (or persist) one for them
+    if branch != "fungi":
+        if want_jgi or jgi_arg:
+            logger.warning("MycoCosm is fungi-only; ignoring it for %s", branch)
+        want_jgi, jgi_arg = False, None
+    ncbi_api, jgi_token = gather_login(want_jgi, jgi_arg)
 
     if not args.resume or args.add:
         date = datetime.now().strftime("%Y%m%d")
@@ -2156,7 +2344,11 @@ def run_update(args, kingdom, rank2lineages):
         )
         mtdb_initialize(init_root, init=True)
         # a resumed initialization keeps its persisted MycoCosm opt-in
-        if config.get("jgi") and not jgi_token:
+        if (
+            config.get("jgi")
+            and config.get("branch", "fungi") == "fungi"
+            and not jgi_token
+        ):
             ncbi_api, jgi_token = gather_login(True, args.jgi_token)
     # load existing database
     else:
@@ -2191,16 +2383,25 @@ def run_update(args, kingdom, rank2lineages):
             )
         else:
             add_mtdb = mtdb(format_path(args.add))
-        add2mtdb(add_mtdb, date, ncbi_api, taxon, rank)
+        add2mtdb(add_mtdb, date, ncbi_api, taxon, rank, overwrite=not args.keep)
         return 0
 
     # update w/a reference
     if args.reference:
         ref_db = mtdb(format_path(args.reference), add_paths=False)
-        if any(not x for x in ref_db["published"]) and not config["nonpublished"]:
-            logger.warning(
-                "nonpublished data detected in reference and will be ignored"
-            )
+        if not config["nonpublished"]:
+            keep = [mtdb_sql.is_published(x) for x in ref_db["published"]]
+            if not all(keep):
+                logger.warning(
+                    f"{keep.count(False)} nonpublished reference entries will be "
+                    "ignored"
+                )
+                ref_db = mtdb(
+                    {
+                        col: [v for v, k in zip(ref_db[col], keep) if k]
+                        for col in mtdb.columns
+                    }
+                )
         new_mtdb, update_mtdb = ref_update(
             ref_db,
             update_path,
@@ -2239,15 +2440,15 @@ def run_update(args, kingdom, rank2lineages):
             tape_wait=args.tape_wait,
         )
 
-    if not update_mtdb:
+    if not has_rows(update_mtdb):
         logger.info("No new data acquired")
         return 0
     elif args.save:
-        new_mtdb.df2db(format_path(update_path + date + ".mtdb"))
-        logger.info(
-            f"Update ready for `mtdb u -a` at "
-            + f'{format_path(update_path + date + ".mtdb")}'
-        )
+        # only the newly acquired genomes, with the full paths of their raw
+        # data: `-a` merges this into the primary, which already holds the rest
+        save_path = format_path(update_path + date + ".mtdb")
+        update_mtdb.df2db(save_path, paths=True)
+        logger.info(f"Update ready for `mtdb u -a` at {save_path}")
         return 0
     else:
         write_update_mtdb(new_mtdb, update_mtdb, date, update_path)

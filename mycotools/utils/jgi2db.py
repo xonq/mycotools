@@ -31,8 +31,11 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
     at this point.
     db will have the index set at "assembly_acc"'''
 
-    db["version"].fillna(0.0)
-    jgi_df["version"] = jgi_df.loc[:, "version"].replace(np.nan, "0.0")
+    # blank ("" when reloaded with keep_default_na=False), NaN, and "v"-prefixed
+    # versions all coerce to a float; db versions are null-checked per row below
+    jgi_df["version"] = pd.to_numeric(
+        jgi_df["version"].astype(str).str.strip().str.lstrip("vV"), errors="coerce"
+    ).fillna(0.0)
     preOmes, biosamples = set(copy.deepcopy(db.index)), set(db["biosample"])
     updates, old_omes, todel_db, todel_jgi = {}, {}, [], []
 
@@ -67,9 +70,10 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
                     + "_"
                     + db.loc[ome, "strain"]
                 )
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [db.loc[ome, "ome"], db_organism, organism]
-                old_omes[db.loc[ome, "ome"]] = copy.deepcopy(db.loc[ome])
+                # keyed by portal, as jgi2db's failed/deferred lists are
+                old_omes[ome] = copy.deepcopy(db.loc[ome])
                 # retain row information
                 #                jgi_df.at[i, 'ome'] = db.at[ome, 'ome'] # keep the same ome code.
                 # I think this ought to be updated to a new code
@@ -91,8 +95,10 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
                     + "_"
                     + db.loc[index, "strain"]
                 )
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [checkOme, db_organism, organism]
+                # retain the NCBI row in case the MycoCosm download fails
+                old_omes[ome] = copy.deepcopy(db.loc[index])
                 todel_db.append(index)
         elif ome.lower() in jgi2ncbi:  # NCBI can be updated to JGI
             low_ome = ome.lower()
@@ -108,14 +114,16 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
                     + "_"
                     + db.loc[index, "strain"]
                 )
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [checkOme, db_organism, organism]
+                # retain the NCBI row in case the MycoCosm download fails
+                old_omes[ome] = copy.deepcopy(db.loc[index])
                 todel_db.append(index)
             else:
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [None, None, organism]
         else:
-            organism = jgi_df["name"].replace(" ", "_")
+            organism = row["name"].replace(" ", "_")
             updates[ome] = [None, None, organism]
 
     todel_db.sort(reverse=True)
@@ -381,7 +389,6 @@ def main(
 
     jgi_df = jgi_df.rename(
         columns={
-            "published(s)": "published",
             ome_col: "assembly_acc",
             "fna_path": "assemblyPath",
             "gff3_path": "gffPath",
@@ -394,23 +401,36 @@ def main(
     for ome_d in failed + deferred:
         ome = ome_d[0]
         if ome in old_rows:  # if there is an old row to add back
-            new_ref_db = new_ref_db.append(old_rows[ome])
+            # DataFrame.append was removed in pandas 2
+            new_ref_db = pd.concat(
+                [new_ref_db, pd.DataFrame([old_rows[ome]]).reset_index()],
+                ignore_index=True,
+            )
 
     old_assembly_accs = set(new_ref_db["assembly_acc"])
     jgi_df = jgi_df.set_index("assembly_acc")
     new_ref_db = new_ref_db.set_index("assembly_acc")
     for ome in updates:  # apply the old ome code to update the version
-        if ome in old_assembly_accs:
+        # a restored (failed) portal is absent from jgi_df; .at would add it
+        if ome in old_assembly_accs and ome in jgi_df.index:
             jgi_df.at[ome, "ome"] = new_ref_db.loc[ome, "ome"]
 
     jgi_df = jgi_df.astype(str)
     jgi_premtdb_df = jgi_df.reset_index()
+    # object dtype so citations (str) and the published flag (int) can share
+    # the column; pandas>=3 will not upcast a float column to hold a string
+    jgi_premtdb_df["published"] = pd.Series(
+        np.nan, index=jgi_premtdb_df.index, dtype=object
+    )
     for i, row in jgi_premtdb_df.iterrows():
-        if not pd.isnull(row["publication(s)"]) and row["publication(s)"]:
-            jgi_premtdb_df.at[i, "published"] = row["publication(s)"]
-        elif not pd.isnull(row["is published"]) and row["is published"]:
+        # astype(str) leaves missing values as NaN on pandas>=3, but as the
+        # string "nan" on older pandas
+        pubs = row["publication(s)"]
+        if isinstance(pubs, str) and pubs not in {"", "nan"}:
+            jgi_premtdb_df.at[i, "published"] = pubs
+        elif row["is published"] == "Y":
             jgi_premtdb_df.at[i, "published"] = 1
-        elif not pd.isnull(row["is public"]) and row["is public"]:
+        elif row["is public"] == "Y":
             jgi_premtdb_df.at[i, "published"] = 1
 
     return jgi_premtdb_df, new_ref_db.reset_index(), failed, deferred
