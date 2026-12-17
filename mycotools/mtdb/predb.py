@@ -301,6 +301,24 @@ def sub_disallowed(data, disallowed=r"""[^\w\d]"""):
         return data
 
 
+_DATED_VERSION = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})(?:[ T]\d{2}:?\d{2}:?\d{2})?$")
+
+
+def normalize_version(version):
+    """The MTDB `version` field. A dated (NCBI) version becomes YYYYMMDD, the
+    format ncbi2db parses; a numbered (MycoCosm) version keeps its decimal
+    point so it compares numerically in jgi2db (1.0 must not become 10)"""
+    if not version:
+        return version
+    if hasattr(version, "strftime"):
+        return version.strftime("%Y%m%d")
+    version = str(version).strip()
+    dated = _DATED_VERSION.match(version)
+    if dated:
+        return "".join(dated.groups())
+    return re.sub(r"[^\w.]", "", version)
+
+
 def _published_value(published, restriction):
     """The `published` field for a predb row. An explicit use restriction
     always wins (`0`); otherwise a citation/date/1 in `published` is kept. A
@@ -334,7 +352,7 @@ def predb2mtdb(predb):
             "genus": sub_disallowed(predb["genus"][i]),
             "species": sub_disallowed(predb["species"][i]),
             "strain": re.sub(r"[^a-zA-Z0-9]", "", predb["strain"][i]),
-            "version": sub_disallowed(predb["version"][i]),
+            "version": normalize_version(predb["version"][i]),
             "biosample": sub_disallowed(predb["biosample"][i]),
             "fna": predb["assemblyPath"][i],
             "gff3": predb["gffPath"][i],

@@ -1728,6 +1728,8 @@ def rogue_update(
     if update_mtdb is None:
         logger.info("No updates")
         sys.exit(0)
+    # newly acquired genomes; these rows supersede their new_mtdb copies
+    update_mtdb["acquisition_date"] = [date for x in update_mtdb["ome"]]
 
     genus_dicts = new_mtdb.assimilate_tax(tax_dicts)
     update_mtdb.assimilate_tax(genus_dicts)

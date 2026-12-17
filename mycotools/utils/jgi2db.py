@@ -67,7 +67,7 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
                     + "_"
                     + db.loc[ome, "strain"]
                 )
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [db.loc[ome, "ome"], db_organism, organism]
                 # keyed by portal, as jgi2db's failed/deferred lists are
                 old_omes[ome] = copy.deepcopy(db.loc[ome])
@@ -92,7 +92,7 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
                     + "_"
                     + db.loc[index, "strain"]
                 )
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [checkOme, db_organism, organism]
                 # retain the NCBI row in case the MycoCosm download fails
                 old_omes[ome] = copy.deepcopy(db.loc[index])
@@ -111,16 +111,16 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
                     + "_"
                     + db.loc[index, "strain"]
                 )
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [checkOme, db_organism, organism]
                 # retain the NCBI row in case the MycoCosm download fails
                 old_omes[ome] = copy.deepcopy(db.loc[index])
                 todel_db.append(index)
             else:
-                organism = jgi_df["name"].replace(" ", "_")
+                organism = row["name"].replace(" ", "_")
                 updates[ome] = [None, None, organism]
         else:
-            organism = jgi_df["name"].replace(" ", "_")
+            organism = row["name"].replace(" ", "_")
             updates[ome] = [None, None, organism]
 
     todel_db.sort(reverse=True)

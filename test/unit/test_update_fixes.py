@@ -187,3 +187,41 @@ def test_jgi_redundancy_check_keeps_replaced_rows_by_portal():
     # displace, keyed by the portal jgi2db reports failures under
     assert set(old_rows) == {"Aspni1", "Fusgr1"}
     assert old_rows["Fusgr1"]["ome"] == "fusgra1"
+    # the logged organism is this row's name, not the whole name column
+    assert updates["Aspni1"][2] == "Aspergillus_niger"
+    assert updates["Fusgr1"][2] == "Fusarium_graminearum"
+
+
+# --- MTDB version field ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("2020-11-10 00:00:00", "20201110"),  # NCBI predb (stringified datetime)
+        (pd.Timestamp("2020-11-10"), "20201110"),
+        ("20201110", "20201110"),
+        (1.0, "1.0"),  # MycoCosm: the decimal point must survive
+        ("2.1", "2.1"),
+        ("v2.0", "v2.0"),
+        ("", ""),
+    ],
+)
+def test_normalize_version(raw, expected):
+    from mycotools.mtdb.predb import normalize_version
+
+    assert normalize_version(raw) == expected
+
+
+def test_normalized_versions_compare_as_their_consumers_expect():
+    from datetime import datetime
+
+    from mycotools.mtdb.predb import normalize_version
+
+    # jgi2db compares floats: a stored 1.0 must lose to a new MycoCosm 2.0
+    assert 2.0 > float(normalize_version(1.0))
+    assert u._version_key(normalize_version("2.0")) > u._version_key(
+        normalize_version(1.0)
+    )
+    # ncbi2db parses the stored NCBI version as %Y%m%d
+    datetime.strptime(normalize_version("2020-11-10 00:00:00"), "%Y%m%d")

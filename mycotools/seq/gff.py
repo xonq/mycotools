@@ -80,11 +80,13 @@ def sort_main(gff):
     return gff
 
 
-def grab_cds(gff_dicts, spacer="\t"):
+def grab_cds(gff_dicts, spacer="\t", pseudogenes=True):
     """Grab CDSs that are associated with genes. gff_dicts is a
-    mycotools.lib.biotools gff2list() list"""
+    mycotools.lib.biotools gff2list() list. `pseudogenes=False` drops the CDSs
+    of `pseudogene`-typed genes, which do not encode a functional protein"""
 
     mrnas, genes, warning, ome = [], [], False, None
+    pseudo_aliases = set()
     for entry in gff_dicts:
         if entry["type"] == "mRNA":
             try:
@@ -98,6 +100,8 @@ def grab_cds(gff_dicts, spacer="\t"):
             try:
                 alias = re.search(gff3_comps()["Alias"], entry["attributes"])[1]
                 genes.extend(alias.split("|"))
+                if entry["type"] == "pseudogene":
+                    pseudo_aliases.update(alias.split("|"))
             except TypeError:
                 if not warning and ome:
                     logger.warning(spacer + "" + str(ome) + " missing aliases")
@@ -105,6 +109,8 @@ def grab_cds(gff_dicts, spacer="\t"):
                 raise TypeError(str(entry))
 
     gene_set = set(genes)
+    if not pseudogenes:
+        gene_set -= pseudo_aliases
     mrna_set = set(x for x in mrnas if x in gene_set)
     out_cds = []
     for entry in gff_dicts:
@@ -717,7 +723,7 @@ def aamain(gff_dicts, assem_dict, spacer="\t", table=1):
     """Translate the proteins of a MycotoolsDB GFF3. `table` is the genetic
     code for CDSs that do not state their own `transl_table`."""
 
-    cdss = grab_cds(gff_dicts, spacer)
+    cdss = grab_cds(gff_dicts, spacer, pseudogenes=False)
     pos_dict, neg_dict = grab_coords(cdss)
     info = translation_info(gff_dicts, cdss, table=table)
 

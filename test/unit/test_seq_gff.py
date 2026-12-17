@@ -171,3 +171,15 @@ def test_alternative_start_codon_only_when_start_is_known_complete(attrs, expect
 def test_minus_strand_start_completeness_reads_end_range(attrs, expected):
     gff = _model_gff("o_1", [(1, 9, 0)], strand="-", attrs=attrs)
     assert _proteins(gff, _minus("CTGGCTTAA"))["o_1"] == expected
+
+
+def test_pseudogene_cds_is_not_translated_but_keeps_its_nucleotides():
+    """Curated pseudogenes (gene type `pseudogene`) carry CDSs but no
+    functional protein: they stay out of the proteome, not out of `seq gff`."""
+    gff = _model_gff("o_1", [(1, 9, 0)]) + _model_gff(
+        "o_pseudogene1", [(10, 18, 0)]
+    ).replace("\tgene\t", "\tpseudogene\t")
+    seq = "ATGGCTTAA" + "ATGTAAGCT"
+    assert set(_proteins(gff, seq)) == {"o_1"}
+    nts = ntmain(gff2list(gff, path=False), {"s1": {"sequence": seq}})
+    assert set(nts) == {"o_1", "o_pseudogene1"}
