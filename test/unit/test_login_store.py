@@ -276,7 +276,11 @@ def test_gather_login_prompts_when_store_lacks_jgi(monkeypatch):
     monkeypatch.setattr(update, "login_check", lambda jgi=True: ("K", ""))
     monkeypatch.setattr(update, "get_login", lambda ncbi, jgi: (None, TOKEN))
     monkeypatch.setattr(update.sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    checked = []
+    monkeypatch.setattr(update, "validate_jgi_token", lambda t, **k: checked.append(t))
     assert update.gather_login(True) == ("K", TOKEN)
+    # validated at login, not hours later at the MycoCosm download step
+    assert checked == [TOKEN]
 
 
 def test_gather_login_exits_without_jgi_token_noninteractive(monkeypatch):

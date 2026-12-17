@@ -65,7 +65,7 @@ from mycotools.download.ncbi import (
     compile_organism_names,
     main as ncbiDwnld,
 )
-from mycotools.download.jgi import main as jgiDwnld
+from mycotools.download.jgi import main as jgiDwnld, validate_jgi_token
 from mycotools.utils.ncbi2db import main as ncbi2db
 from mycotools.utils.jgi2db import main as jgi2db
 from mycotools.mtdb.predb import main as predb2mtdb
@@ -2016,6 +2016,10 @@ def gather_login(mycocosm, jgi_token=None):
             "one via `mtdb manage -s --jgi_token`"
         )
         sys.exit(100)
+    # validate now: the MycoCosm downloads come hours into the update, after
+    # the table, lineage, and NCBI overlap steps an expired token would waste
+    logger.info("Validating the JGI session token")
+    validate_jgi_token(jgi_token, spacer="")
     return ncbi_api, jgi_token
 
 
