@@ -192,6 +192,51 @@ def test_jgi_redundancy_check_keeps_replaced_rows_by_portal():
     assert updates["Fusgr1"][2] == "Fusarium_graminearum"
 
 
+def test_jgi_versions_survive_the_posttax_cache_round_trip(tmp_path):
+    # a strainless name never reached the version parse; its NaN version was
+    # cached blank and reloaded as "", which crashed float() on resume
+    df = pd.DataFrame(
+        {
+            "name": ["Aspergillus niger ATCC1015 v4.0", "Amanita muscaria"],
+            "portal": ["Aspni7", "Amamu1"],
+            "publication(s)": ["", ""],
+        }
+    )
+    out = u.prep_jgi_cols(df, "name").set_index("portal")
+    assert out.at["Amamu1", "version"] == 0.0
+    assert out.at["Aspni7", "version"] == 4.0
+
+    cache = tmp_path / "x.jgi.posttax.df"
+    out.reset_index().to_csv(cache, sep="\t", index=None)
+    jgi_df = pd.read_csv(cache, sep="\t", keep_default_na=False)
+    jgi_df["biosample"] = ""
+    db = pd.DataFrame(
+        columns=["ome", "genus", "species", "strain", "version", "source",
+                 "biosample", "assembly_acc", "published"]
+    )
+    jgi2db.jgi_redundancy_check(db, jgi_df)
+
+
+@pytest.mark.parametrize("raw", ["", float("nan"), "v1.0", "1.0", 1.0])
+def test_jgi_redundancy_check_coerces_mycocosm_versions(raw):
+    db = pd.DataFrame(
+        columns=["ome", "genus", "species", "strain", "version", "source",
+                 "biosample", "assembly_acc", "published"]
+    )
+    jgi_df = pd.DataFrame(
+        {
+            "portal": ["Amamu1"],
+            "version": [raw],
+            "biosample": [""],
+            "publication(s)": [""],
+            "name": ["Amanita muscaria"],
+        }
+    )
+    out, _, updates, _ = jgi2db.jgi_redundancy_check(db, jgi_df)
+    assert out["version"].dtype == float
+    assert "Amamu1" in updates
+
+
 # --- MTDB version field ---------------------------------------------------------
 
 

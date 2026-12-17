@@ -745,6 +745,9 @@ def prep_jgi_cols(jgi_df, name_col="name"):
     # fillna first: under pandas>=3 `astype(str)` keeps missing values as NaN
     # (the new `str` dtype) rather than stringifying them to 'nan'
     jgi_df["publication(s)"] = jgi_df["publication(s)"].fillna("").astype(str)
+    # default every row: names without a strain never reach the version parse,
+    # and a NaN version reloads as "" from the cached .jgi.posttax.df
+    jgi_df["version"] = 0.0
     for i, row in jgi_df.iterrows():
         taxa = re.sub(r"[^ a-zA-Z0-9\.]", "", row[name_col]).split()
         jgi_df.at[i, "genus"] = taxa[0].replace(".", "")

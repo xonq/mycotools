@@ -31,8 +31,11 @@ def jgi_redundancy_check(db, jgi_df, duplicates={}, ome_col="portal", jgi2ncbi={
     at this point.
     db will have the index set at "assembly_acc"'''
 
-    db["version"].fillna(0.0)
-    jgi_df["version"] = jgi_df.loc[:, "version"].replace(np.nan, "0.0")
+    # blank ("" when reloaded with keep_default_na=False), NaN, and "v"-prefixed
+    # versions all coerce to a float; db versions are null-checked per row below
+    jgi_df["version"] = pd.to_numeric(
+        jgi_df["version"].astype(str).str.strip().str.lstrip("vV"), errors="coerce"
+    ).fillna(0.0)
     preOmes, biosamples = set(copy.deepcopy(db.index)), set(db["biosample"])
     updates, old_omes, todel_db, todel_jgi = {}, {}, [], []
 
