@@ -369,11 +369,53 @@ def test_cli_ome_lookup_identical_across_backends(mtdb_root, flat_db, sql_db):
 
 
 def test_cli_migrate(mtdb_root, flat_db):
-    result = _cli(mtdb_root, "manage", "--migrate", "-y")
+    before = Path(flat_db).read_bytes()
+    result = _cli(mtdb_root, "m", "--migrate", "-y")
     assert result.returncode == 0, result.stderr
-    assert mtdb_sql.is_sqlite(mtdb_root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME)
+    target = mtdb_root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME
+    assert mtdb_sql.is_sqlite(target)
+    assert _cli(mtdb_root).stdout.strip() == str(target)  # now the primary
+    # the flat file is a snapshot, untouched; nothing is staged beside it
+    assert Path(flat_db).read_bytes() == before
+    assert sorted(p.name for p in target.parent.iterdir()) == [
+        "20240101.mtdb", mtdb_sql.PRIMARY_DB_NAME
+    ]
+    # every field of every genome survives
+    assert mtdb(str(target)) == mtdb(flat_db)
     # migrating twice is a no-op, not an error
     assert _cli(mtdb_root, "manage", "--migrate", "-y").returncode == 0
+
+
+def test_cli_migrate_declined_writes_nothing(mtdb_root, flat_db):
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+    result = subprocess.run(
+        [sys.executable, "-m", "mycotools.mtdb", "m", "--migrate"],
+        input="n\n", capture_output=True, text=True, timeout=120, env=env,
+    )
+    assert result.returncode == 1
+    assert not (mtdb_root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME).exists()
+
+
+def test_migrate_refuses_duplicate_omes(mtdb_root, flat_db):
+    # SQLite keys genomes by ome, so a duplicate would collapse to one row
+    lines = Path(flat_db).read_text().splitlines(keepends=True)
+    row = next(line for line in lines if not line.startswith("#"))
+    Path(flat_db).write_text("".join(lines) + row)
+    result = _cli(mtdb_root, "m", "--migrate", "-y")
+    assert result.returncode == 1
+    assert row.split("\t")[0] in result.stderr + result.stdout
+    assert not (mtdb_root / "mtdb" / mtdb_sql.PRIMARY_DB_NAME).exists()
+    assert _cli(mtdb_root).stdout.strip() == flat_db
+
+
+def test_migrate_incomplete_never_becomes_primary(mtdb_root, flat_db, monkeypatch):
+    # `primary_db()` prefers mtdb.db once it exists, so a short write must not
+    # be left there in place of the flat primary
+    from mycotools.mtdb import manage
+
+    monkeypatch.setattr(manage.mtdb_sql, "count", lambda path: 1)
+    assert manage.migrate(yes=True) == 1
+    assert sorted(p.name for p in (mtdb_root / "mtdb").iterdir()) == ["20240101.mtdb"]
 
 
 def test_cli_extract_identical_across_backends(mtdb_root, flat_db, sql_db):
