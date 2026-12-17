@@ -4,6 +4,7 @@ import os
 import sys
 import logging
 import argparse
+from collections import Counter
 from mycotools.lib.dbtools import (
     clean_jgi_token,
     login_check,
@@ -168,16 +169,39 @@ def migrate(yes=False):
     target = format_path("$MYCODB/" + mtdb_sql.PRIMARY_DB_NAME)
     db = mtdb(db_path)
     n = len(db["ome"])
+    # SQLite keys genomes by ome, so a duplicate would silently collapse to one
+    # row and a blank one would be skipped; refuse rather than drop genomes
+    counts = Counter(db["ome"])
+    dups = sorted(ome for ome, c in counts.items() if ome and c > 1)
+    blank = counts.get("", 0)
+    if dups or blank:
+        if dups:
+            logger.error(
+                "%d ome(s) appear on more than one row: %s%s",
+                len(dups),
+                ", ".join(dups[:10]),
+                "..." if len(dups) > 10 else "",
+            )
+        if blank:
+            logger.error("%d row(s) have no ome", blank)
+        logger.error("Resolve these in %s before migrating", db_path)
+        return 1
     if not yes:
         check = input(f"Convert {n} genomes in {db_path} to {target}? [y/N]: ")
         if check.lower() not in {"yes", "y"}:
             return 1
 
-    db.to_sql(target)
-    migrated = mtdb_sql.count(target)
+    # build beside the target and swap in only once verified: `primary_db()`
+    # prefers `mtdb.db` the moment it exists, so an incomplete one left there
+    # would silently replace the flat primary
+    staging = target + ".migrating"
+    db.to_sql(staging)
+    migrated = mtdb_sql.count(staging)
     if migrated != n:
+        Path(staging).unlink()
         logger.error("migrated %d of %d genomes; %s left in place", migrated, n, db_path)
         return 1
+    Path(staging).replace(target)
     logger.info("Migrated %d genomes -> %s", migrated, target)
     logger.info("%s is now a snapshot and is no longer read", db_path)
     return 0
